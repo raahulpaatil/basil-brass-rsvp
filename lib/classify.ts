@@ -82,9 +82,46 @@ export async function classifyReply(text: string): Promise<Classification> {
   if (rules.intent === 'opt_out') return rules;
   const key = process.env.GEMINI_API_KEY;
   if (!key || !clean.trim()) return rules;
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const models = [process.env.GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-flash-latest'].filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
+  let model = models[0];
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    let res: Response | null = null;
+    for (const m of models) {
+      model = m;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        res = await callGemini(key, m, clean);
+        if (res.ok || (res.status !== 503 && res.status !== 429)) break;
+      }
+      if (res && res.ok) break;
+    }
+    if (!res) throw new Error('no response');
+    return await finish(res);
+  } catch (e) {
+    void trace('classify-reply-fallback', { chars: clean.length }, { intent: rules.intent }, { error: String(e).slice(0, 120) });
+    return rules;
+  }
+
+  async function finish(res: Response): Promise<Classification> {
+    if (!res.ok) throw new Error(`gemini ${res.status}`);
+    const data: any = await res.json();
+    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    const j = JSON.parse(raw);
+    if (!['coming', 'declined', 'unclear', 'opt_out'].includes(j.intent)) throw new Error('bad intent');
+    const out: Classification = {
+      intent: j.intent,
+      plus_ones: Math.max(0, Math.min(20, Math.floor(Number(j.plus_ones) || 0))),
+      dietary: Array.isArray(j.dietary) ? j.dietary.map((d: unknown) => String(d).slice(0, 60)).slice(0, 10) : [],
+      source: 'gemini',
+    };
+    if (out.intent !== 'coming') { out.plus_ones = 0; out.dietary = []; }
+    void trace('classify-reply', { chars: clean.length }, { intent: out.intent, plus_ones: out.plus_ones, dietary: out.dietary }, { model });
+    return out;
+  }
+}
+
+async function callGemini(key: string, model: string, clean: string): Promise<Response> {
+  {
+    return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({
@@ -104,24 +141,7 @@ export async function classifyReply(text: string): Promise<Classification> {
           },
         },
       }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) throw new Error(`gemini ${res.status}`);
-    const data: any = await res.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-    const j = JSON.parse(raw);
-    if (!['coming', 'declined', 'unclear', 'opt_out'].includes(j.intent)) throw new Error('bad intent');
-    const out: Classification = {
-      intent: j.intent,
-      plus_ones: Math.max(0, Math.min(20, Math.floor(Number(j.plus_ones) || 0))),
-      dietary: Array.isArray(j.dietary) ? j.dietary.map((d: unknown) => String(d).slice(0, 60)).slice(0, 10) : [],
-      source: 'gemini',
-    };
-    if (out.intent !== 'coming') { out.plus_ones = 0; out.dietary = []; }
-    void trace('classify-reply', { chars: clean.length }, { intent: out.intent, plus_ones: out.plus_ones, dietary: out.dietary }, { model });
-    return out;
-  } catch (e) {
-    void trace('classify-reply-fallback', { chars: clean.length }, { intent: rules.intent }, { error: String(e).slice(0, 120) });
-    return rules;
   }
 }
