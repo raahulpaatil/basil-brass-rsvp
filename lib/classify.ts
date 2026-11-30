@@ -6,6 +6,7 @@ export interface Classification {
   plus_ones: number;
   dietary: string[];
   source: 'gemini' | 'rules';
+  note?: string;
 }
 
 const WORDS: Record<string, number> = { one: 1, a: 1, an: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
@@ -89,8 +90,8 @@ export async function classifyReply(text: string): Promise<Classification> {
     for (const m of models) {
       model = m;
       for (let attempt = 0; attempt < 2; attempt++) {
-        res = await callGemini(key, m, clean);
-        if (res.ok || (res.status !== 503 && res.status !== 429)) break;
+        res = await callGemini(key, m, clean, attempt === 0);
+        if (res.ok || (res.status !== 503 && res.status !== 429 && res.status !== 400)) break;
       }
       if (res && res.ok) break;
     }
@@ -98,7 +99,7 @@ export async function classifyReply(text: string): Promise<Classification> {
     return await finish(res);
   } catch (e) {
     void trace('classify-reply-fallback', { chars: clean.length }, { intent: rules.intent }, { error: String(e).slice(0, 120) });
-    return rules;
+    return { ...rules, note: String(e).slice(0, 120) };
   }
 
   async function finish(res: Response): Promise<Classification> {
@@ -119,7 +120,7 @@ export async function classifyReply(text: string): Promise<Classification> {
   }
 }
 
-async function callGemini(key: string, model: string, clean: string): Promise<Response> {
+async function callGemini(key: string, model: string, clean: string, thinkingOff = true): Promise<Response> {
   {
     return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
@@ -129,6 +130,7 @@ async function callGemini(key: string, model: string, clean: string): Promise<Re
         contents: [{ role: 'user', parts: [{ text: `Guest reply:\n"""\n${clean}\n"""` }] }],
         generationConfig: {
           temperature: 0,
+          ...(thinkingOff ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
           responseMimeType: 'application/json',
           responseSchema: {
             type: 'OBJECT',
@@ -141,7 +143,7 @@ async function callGemini(key: string, model: string, clean: string): Promise<Re
           },
         },
       }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(20000),
     });
   }
 }

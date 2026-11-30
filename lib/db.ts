@@ -66,6 +66,7 @@ const SCHEMA = [
     error text,
     created_at timestamptz NOT NULL DEFAULT now()
   )`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 1`,
   `CREATE INDEX IF NOT EXISTS emails_run_idx ON emails (run_id, id)`,
   `CREATE INDEX IF NOT EXISTS runs_event_idx ON runs (event_id, created_at)`,
 ];

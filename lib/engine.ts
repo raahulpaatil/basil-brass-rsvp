@@ -2,7 +2,7 @@ import { type Db, type Row, ensureSchema } from './db';
 import { allocate, type AllocInput, type GuestStatus } from './allocate';
 import { buildFinalReport } from './report';
 import { classifyReply, type Classification } from './classify';
-import { defaultMailer, type Mailer } from './email';
+import { defaultMailer, deliver, type Mailer } from './email';
 import { parseWorkbook, type EventInfo, type GuestInfo } from './validate';
 
 export interface Deps {
@@ -154,7 +154,8 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
   }
 
   const cls = await deps.classify(body);
-  await logIn('received');
+  // Feedback loop: if the language model was expected but we fell back to rules, queue this reply for a second look.
+  await logIn(cls.source === 'rules' && cls.note ? 'needs_review' : 'received');
   const gid = guest.guest_id as string;
   const upd = (sql: string, p: unknown[]) => db.query(`UPDATE guests SET ${sql} WHERE run_id=$1 AND guest_id=$2`, [run.id, gid, ...p]);
 
@@ -185,7 +186,7 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
       await upd(`status='unclear_final'`, []);
     }
   }
-  return { ok: true, accepted: true, guest_id: gid, interpreted_as: cls.intent, plus_ones: cls.plus_ones, source: cls.source };
+  return { ok: true, accepted: true, guest_id: gid, interpreted_as: cls.intent, plus_ones: cls.plus_ones, source: cls.source, ...(cls.note ? { llm_note: cls.note } : {}) };
 }
 
 /* ---------- time-driven work ---------- */
@@ -265,11 +266,57 @@ export async function tickRun(db: Db, run: Row, now: Date, deps: Deps = defaultD
 
 export async function tickAll(db: Db, now: Date, deps: Deps = defaultDeps) {
   await ensureSchema(db);
+  try { await retryFailedEmails(db); await reviewFlaggedReplies(db, now, deps); } catch (err) { console.error('feedback loops failed', err); }
   const runs = await db.query(`SELECT * FROM runs WHERE status='open' ORDER BY created_at LIMIT 200`);
   for (const run of runs) {
     try { await tickRun(db, run, now, deps); } catch (e) { console.error('tick failed for', run.id, e); }
   }
   return runs.length;
+}
+
+
+/* ---------- feedback loops ---------- */
+
+/** Loop 1: outbound emails that failed to send are retried (max 3 attempts). */
+export async function retryFailedEmails(db: Db, limit = 20) {
+  const rows = await db.query(`SELECT id, to_addr, subject, body, attempts FROM emails WHERE direction='out' AND status='failed' AND attempts < 3 ORDER BY id LIMIT $1`, [limit]);
+  let fixed = 0;
+  for (const r of rows) {
+    const claimed = await db.query(`UPDATE emails SET attempts = attempts + 1 WHERE id=$1 AND status='failed' AND attempts=$2 RETURNING id`, [r.id, r.attempts]);
+    if (!claimed.length) continue;
+    const res = await deliver({ to: r.to_addr, subject: r.subject, body: r.body });
+    await db.query(`UPDATE emails SET status=$2, error=$3 WHERE id=$1`, [r.id, res.status === 'failed' ? 'failed' : res.status, res.error]);
+    if (res.status !== 'failed') fixed++;
+  }
+  return fixed;
+}
+
+/** Loop 2: replies the model could not read (fallback to rules) are re-read later; a clear answer then replaces the guess. */
+export async function reviewFlaggedReplies(db: Db, now: Date, deps: Deps = defaultDeps, limit = 10) {
+  const rows = await db.query(
+    `SELECT e.id, e.run_id, e.guest_id, e.body, e.attempts FROM emails e JOIN runs r ON r.id = e.run_id
+     WHERE e.direction='in' AND e.status='needs_review' AND r.status='open' ORDER BY e.id LIMIT $1`, [limit]);
+  let changed = 0;
+  for (const m of rows) {
+    const claimed = await db.query(`UPDATE emails SET attempts = attempts + 1 WHERE id=$1 AND status='needs_review' AND attempts=$2 RETURNING id`, [m.id, m.attempts]);
+    if (!claimed.length) continue;
+    const cls = await deps.classify(m.body);
+    if (cls.source !== 'gemini') {
+      if (m.attempts + 1 >= 4) await db.query(`UPDATE emails SET status='review_failed' WHERE id=$1`, [m.id]);
+      continue;
+    }
+    // Only act if no newer reply from the same guest exists.
+    const newer = await db.query(`SELECT 1 FROM emails WHERE run_id=$1 AND guest_id=$2 AND direction='in' AND id > $3 LIMIT 1`, [m.run_id, m.guest_id, m.id]);
+    if (!newer.length) {
+      const q = (sql: string, p: unknown[]) => db.query(`UPDATE guests SET ${sql} WHERE run_id=$1 AND guest_id=$2 AND status IN ('pending','unclear','unclear_final','declined','coming')`, [m.run_id, m.guest_id, ...p]);
+      if (cls.intent === 'coming') await q(`status='coming', plus_ones=$3, dietary=$4, replied_at=COALESCE(replied_at, $5::timestamptz)`, [cls.plus_ones, JSON.stringify(cls.dietary), now.toISOString()]);
+      else if (cls.intent === 'declined') await q(`status='declined', plus_ones=0, dietary='[]'`, []);
+      else if (cls.intent === 'opt_out') await q(`status='optout', plus_ones=0, dietary='[]'`, []);
+      if (cls.intent !== 'unclear') changed++;
+    }
+    await db.query(`UPDATE emails SET status='reviewed' WHERE id=$1`, [m.id]);
+  }
+  return changed;
 }
 
 /* ---------- read models ---------- */

@@ -3,6 +3,7 @@ import { handleReply } from '@/lib/engine';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 /** POST { event_id | run_id, guest_id | from, body | message | text }  Records a guest's reply as if it had arrived by email. */
 export async function POST(req: Request) {

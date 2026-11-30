@@ -3,6 +3,7 @@ import { handleReply } from '@/lib/engine';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 function addr(s: string): string {
   const m = s.match(/<([^>]+)>/);
