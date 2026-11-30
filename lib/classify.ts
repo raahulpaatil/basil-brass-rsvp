@@ -82,7 +82,7 @@ export async function classifyReply(text: string): Promise<Classification> {
   if (rules.intent === 'opt_out') return rules;
   const key = process.env.GEMINI_API_KEY;
   if (!key || !clean.trim()) return rules;
-  const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
