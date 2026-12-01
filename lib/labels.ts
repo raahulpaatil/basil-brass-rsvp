@@ -53,9 +53,14 @@ export function modeBanner(mode: 'log' | 'resend', rerouted: boolean): string {
     : 'Emails go out through a mail service. Guest replies are entered in this app unless inbound email is connected.';
 }
 
-/** Hide the automated test harness events from the default list. Their data is kept; only the list view skips them. */
-export function isTestEvent(r: { event_id?: unknown; event_name?: unknown }): boolean {
-  return /^gld-/i.test(String(r.event_id ?? ''));
+/** Runs created before the public release are development and test runs. */
+const RELEASE_CUTOFF = Date.parse('2026-12-01T00:00:00Z');
+
+/** Hide automated test events and pre-release development runs from the default list. Their data is kept; only the list view skips them. */
+export function isTestEvent(r: { event_id?: unknown; event_name?: unknown; created_at?: unknown }): boolean {
+  if (/^gld-/i.test(String(r.event_id ?? ''))) return true;
+  const t = r.created_at == null ? NaN : new Date(r.created_at as any).getTime();
+  return Number.isFinite(t) && t < RELEASE_CUTOFF;
 }
 
 const KINDS: Record<string, string> = { invite: 'Invitation', reminder: 'Reminder', clarify: 'Clarification request', waitlist: 'Waitlist notice', escalation: 'VIP escalation', final: 'Final report', problem: 'Problem notice' };

@@ -12,6 +12,11 @@ describe('test events stay out of the default event list (data is kept, only hid
     expect(isTestEvent({ event_id: 'gld-x', event_name: 'Anything' })).toBe(true);
     expect(isTestEvent({ event_id: 'EV-01', event_name: 'Golden Gala Night' })).toBe(false);
     expect(isTestEvent({ event_id: 'EV-01', event_name: 'Annual Client Dinner' })).toBe(false);
+    expect(isTestEvent({ event_id: 'EV-01', event_name: 'Annual Client Dinner', created_at: '2026-12-01T05:00:00Z' })).toBe(false);
+  });
+  it('also hides development runs created before the public release (kept in the database)', () => {
+    expect(isTestEvent({ event_id: 'EV-01', event_name: 'Annual Client Dinner', created_at: '2026-11-30T21:14:00Z' })).toBe(true);
+    expect(isTestEvent({ event_id: 'P2', event_name: 'Golden P2', created_at: new Date('2026-11-30T20:35:00Z') })).toBe(true);
   });
 });
 
