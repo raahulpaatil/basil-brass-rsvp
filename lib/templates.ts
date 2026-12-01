@@ -6,7 +6,8 @@ const list = (xs: string[]) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1
 
 export function fmtMin(m: number): string {
   if (m >= 120 && m % 60 === 0) return `${m / 60} hours`;
-  return `${Math.round(m * 10) / 10} minutes`;
+  const n = Math.round(m * 10) / 10;
+  return `${n} ${n === 1 ? 'minute' : 'minutes'}`;
 }
 
 const within = (minutes?: number) => (minutes && minutes > 0 ? fmtMin(Math.max(1, Math.round(minutes))) : '');
