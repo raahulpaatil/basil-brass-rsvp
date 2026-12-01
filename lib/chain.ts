@@ -46,3 +46,10 @@ export async function claimChainSlot(db: Db, now: Date): Promise<boolean> {
   );
   return r.length > 0;
 }
+
+/** True when no tick has run for `seconds` (used so page views and API hits can drive the clock too). */
+export async function tickIsStale(db: Db, now: Date, seconds: number): Promise<boolean> {
+  await ensureSchema(db);
+  const r = await db.query(`SELECT 1 FROM tick_log WHERE at > $1::timestamptz - make_interval(secs => $2) LIMIT 1`, [now.toISOString(), seconds]);
+  return r.length === 0;
+}

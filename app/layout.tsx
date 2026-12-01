@@ -1,6 +1,9 @@
 import type { ReactNode } from 'react';
 import './globals.css';
+import { after } from 'next/server';
 import { emailMode } from '@/lib/email';
+import { getDb } from '@/lib/db';
+import { driveIfStale } from '@/lib/drive';
 import { modeBanner } from '@/lib/labels';
 
 export const metadata = {
@@ -13,6 +16,8 @@ export const dynamic = 'force-dynamic';
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   const mode = emailMode();
+  // Any page view keeps the clock running if the scheduled chain ever stalls.
+  if (process.env.DATABASE_URL) after(async () => { try { await driveIfStale(getDb(), new Date()); } catch { /* best effort */ } });
   return (
     <html lang="en">
       <body>

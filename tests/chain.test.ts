@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { logTick, recentTicks, needsChain, claimChainSlot } from '../lib/chain';
+import { logTick, recentTicks, needsChain, claimChainSlot, tickIsStale } from '../lib/chain';
+import { driveIfStale } from '../lib/drive';
 import { startRun } from '../lib/engine';
 import { ensureSchema } from '../lib/db';
 import { mkDb, rig, ev, guest, t0, at, runRow } from './helpers';
@@ -34,5 +35,17 @@ describe('self-driving tick chain', () => {
     expect(await claimChainSlot(db, at(0))).toBe(true);
     expect(await claimChainSlot(db, at(10))).toBe(false);               // a second chain starting too soon dies out
     expect(await claimChainSlot(db, at(45))).toBe(true);                // the next hop (about a minute later) continues
+  });
+
+  it('any page view or API hit also drives the clock, but only when no tick ran for a minute and work is due', async () => {
+    const db = await mkDb(); const r = rig(db);
+    await startRun(db, ev({ rsvp_window_minutes: 30 }), [guest(1)], t0, r.deps);
+    expect(await tickIsStale(db, at(5), 60)).toBe(true);                 // nothing ever ticked
+    expect(await driveIfStale(db, at(5), r.deps)).toBe(true);            // ran one
+    expect(await driveIfStale(db, at(30), r.deps)).toBe(false);          // a tick ran 25 s ago: skip
+    expect((await recentTicks(db, 5)).map((x: any) => x.source)).toEqual(['page']);
+    expect(await driveIfStale(db, at(80), r.deps)).toBe(true);           // stale again
+    const idle = await mkDb();
+    expect(await driveIfStale(idle, at(5), r.deps)).toBe(false);         // no event needs attention: nothing to do
   });
 });
