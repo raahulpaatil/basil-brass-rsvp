@@ -11,6 +11,7 @@ export async function GET() {
     repo: process.env.VERCEL_GIT_REPO_OWNER && process.env.VERCEL_GIT_REPO_SLUG ? `https://github.com/${process.env.VERCEL_GIT_REPO_OWNER}/${process.env.VERCEL_GIT_REPO_SLUG}` : null,
     email_mode: emailMode(),
     llm: process.env.GEMINI_API_KEY ? 'gemini' : 'rules-only',
+    gemini_backup_key: !!process.env.GEMINI_API_KEY_BACKUP,
     gemini_models: [process.env.GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-flash-latest'].filter((m, i, a): m is string => !!m && a.indexOf(m) === i),
     langfuse: process.env.LANGFUSE_PUBLIC_KEY && process.env.LANGFUSE_SECRET_KEY ? 'configured' : 'off',
     langfuse_note: 'Trace counts below mean the Langfuse endpoint accepted the export (HTTP 2xx). They do not prove a trace is visible in the Langfuse UI.',

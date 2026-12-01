@@ -239,8 +239,9 @@ export async function classifyReply(text: string, opts: ClassifyOpts = {}): Prom
   const rules = classifyRules(clean);
   // Safety rule: never keep emailing someone who asked to be left alone, whatever the model says.
   if (rules.intent === 'opt_out') return rules;
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || !clean.trim()) return rules;
+  // Main key first; the backup key (a different project, so a different quota) is tried when the main one is rejected, rate limited or out of quota.
+  const keys = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEY_BACKUP].map((k) => k?.trim()).filter((k, i, a): k is string => !!k && a.indexOf(k) === i);
+  if (!keys.length || !clean.trim()) return rules;
 
   const started = Date.now();
   const deadline = started + (opts.budgetMs ?? DEFAULT_BUDGET_MS);
@@ -249,20 +250,25 @@ export async function classifyReply(text: string, opts: ClassifyOpts = {}): Prom
   let retryAfter: number | undefined;
   let result: Classification | null = null;
 
+  for (let ki = 0; ki < keys.length && !result; ki++) {
+  if (ki > 0 && deadline - Date.now() < MIN_CALL_MS) break;
+  const key = keys[ki];
+  const tag = ki > 0 ? ' (backup key)' : '';
   outer: for (const model of models) {
-    const cool = cooldownUntil.get(model) ?? 0;
+    const cdKey = `${ki}:${model}`;
+    const cool = cooldownUntil.get(cdKey) ?? 0;
     if (cool > Date.now()) {
       const wait = Math.ceil((cool - Date.now()) / 1000);
-      notes.push(`${model}: backing off ${wait}s`);
+      notes.push(`${model}${tag}: backing off ${wait}s`);
       retryAfter = Math.min(retryAfter ?? Infinity, wait);
       continue;
     }
     for (let v = variantFor.get(model) ?? 0; v < THINKING_VARIANTS.length; v++) {
       const remaining = deadline - Date.now();
-      if (remaining < MIN_CALL_MS) { notes.push(`${model}: out of time budget`); break outer; }
+      if (remaining < MIN_CALL_MS) { notes.push(`${model}${tag}: out of time budget`); break outer; }
       const t0 = Date.now();
       const r = await withSlot(deadline, (left) => callGemini(key, model, clean, THINKING_VARIANTS[v], Math.min(PER_CALL_MS, left)));
-      if (r === QUEUE_TIMEOUT) { notes.push(`${model}: waited too long in the queue (time budget)`); break outer; }
+      if (r === QUEUE_TIMEOUT) { notes.push(`${model}${tag}: waited too long in the queue (time budget)`); break outer; }
       if (r.ok) {
         try {
           const parsed = parseGeminiResponse(r.data);
@@ -270,28 +276,29 @@ export async function classifyReply(text: string, opts: ClassifyOpts = {}): Prom
           result = { ...parsed, source: 'gemini', model, latency_ms: Date.now() - t0 };
           break outer;
         } catch (e) {
-          notes.push(`${model}: ${sanitize(e, 80)}`);
+          notes.push(`${model}${tag}: ${sanitize(e, 80)}`);
           break; // a different model may answer correctly
         }
       }
       if (r.status === 429) {
         const wait = Math.max(5, Math.min(120, r.retryAfterS ?? 30));
-        cooldownUntil.set(model, Date.now() + wait * 1000); // no retry burst against a rate-limited model
+        cooldownUntil.set(cdKey, Date.now() + wait * 1000); // no retry burst against a rate-limited model
         retryAfter = Math.min(retryAfter ?? Infinity, wait);
-        notes.push(`${model}: 429 rate limited${r.quota ? ` (${r.quota})` : ''}, retry in ~${wait}s`);
+        notes.push(`${model}${tag}: 429 rate limited${r.quota ? ` (${r.quota})` : ''}, retry in ~${wait}s`);
         break;
       }
       if (r.status === 400 && /think|budget|level/i.test(r.message ?? '') && v < THINKING_VARIANTS.length - 1) continue; // try the next thinking setting
-      if (r.status === 404) { cooldownUntil.set(model, Date.now() + 10 * 60_000); notes.push(`${model}: 404 model not available`); break; }
-      if (r.status === 401 || r.status === 403) { notes.push(`${model}: ${r.status} key rejected`); break outer; }
+      if (r.status === 404) { cooldownUntil.set(cdKey, Date.now() + 10 * 60_000); notes.push(`${model}${tag}: 404 model not available`); break; }
+      if (r.status === 401 || r.status === 403) { notes.push(`${model}${tag}: ${r.status} key rejected`); break outer; }
       if (r.status === 0 || r.status >= 500) {
-        notes.push(`${model}: ${r.networkError ?? r.status}`);
-        cooldownUntil.set(model, Date.now() + 5000);
+        notes.push(`${model}${tag}: ${r.networkError ?? r.status}`);
+        cooldownUntil.set(cdKey, Date.now() + 5000);
         break;
       }
-      notes.push(`${model}: ${r.status} ${r.message ?? ''}`.trim());
+      notes.push(`${model}${tag}: ${r.status} ${r.message ?? ''}`.trim());
       break;
     }
+  }
   }
 
   const finished = Date.now();
