@@ -6,12 +6,13 @@ import { gmailAddress, gmailMode, isLiveHost } from './live';
 import { sanitize } from './trace';
 
 const MIN_GAP_S = 20; // at most one inbox check per 20 seconds, however many pages and ticks ask
-const MAX_PER_POLL = 10;
+const MAX_PER_POLL = 40; // per poll; the tick deadline stops it earlier if time runs short, the rest is picked up next poll
 const CLAIM_STALE_S = 120;
 
 /** Only the fresh part of a reply: drop quoted history. */
 export function freshText(text: string): string {
-  return text.split(/\n\s*(?:On .{0,200}wrote:|-{2,} ?Original Message|From: |_{5,})/s)[0].trim();
+  const head = text.split(/(?:^|\n)\s*(?:On .{0,200}wrote:|-{2,} ?Original Message|From: |_{5,})/s)[0];
+  return head.split('\n').filter((l) => !/^\s*>/.test(l)).join('\n').trim();
 }
 
 export interface PollResult { polled: boolean; seen: number; accepted: number; unmatched: number; ignored: number; error?: string }
@@ -35,7 +36,7 @@ export async function pollInbox(db: Db, now: Date, deps: Deps, opts: { deadline?
   if (!gate.length) return out;
   out.polled = true;
   let ids: string[];
-  try { ids = await listInboxIds(25); }
+  try { ids = await listInboxIds(100, 3); } // up to 300 newest messages
   catch (e) { return fail(db, out, e); }
   if (!ids.length) { await markOk(db, iso); return out; }
   const known = await db.query(`SELECT message_id FROM inbox_seen WHERE message_id = ANY($1::text[]) AND (status <> 'claimed' OR claimed_at > $2::timestamptz - make_interval(secs => $3))`, [ids, iso, CLAIM_STALE_S]);
@@ -84,13 +85,15 @@ async function process(db: Db, msg: GmailMsg, now: Date, deps: Deps, deadline?: 
       `SELECT r.* FROM runs r JOIN guests g ON g.run_id=r.id WHERE lower(g.email)=lower($1) AND r.status='open' ORDER BY r.created_at DESC LIMIT 5`,
       [msg.from],
     );
-    run = rows.find((r) => isLiveHost(r.host_email));
+    const liveRows = rows.filter((r) => isLiveHost(r.host_email));
+    if (liveRows.length > 1) return { status: 'unmatched', detail: 'sender is invited to several open events and the reply has no [EVENT-ID] in its subject' };
+    run = liveRows[0];
     if (!run) return { status: 'unmatched', detail: 'no open live event for this sender' };
   }
   if (!isLiveHost(run.host_email)) return { status: 'ignored', detail: 'event is simulated, not a live-email event', runId: run.id };
   const known = await db.query(`SELECT 1 FROM guests WHERE run_id=$1 AND lower(email)=lower($2) LIMIT 1`, [run.id, msg.from]);
   if (!known.length) return { status: 'unmatched', detail: 'sender is not on this event\'s guest list', runId: run.id };
-  const res: any = await handleReply(db, { runId: run.id, from: msg.from, body: freshText(msg.text) || msg.text }, now, deps, { deadline });
+  const res: any = await handleReply(db, { runId: run.id, from: msg.from, arrivedAt: msg.at ? new Date(Math.min(msg.at, now.getTime())) : undefined, body: freshText(msg.text) }, now, deps, { deadline });
   if (!res.ok) return { status: 'unmatched', detail: String(res.error ?? 'not matched'), runId: run.id };
   return { status: res.accepted ? 'accepted' : 'ignored', detail: res.accepted ? `read as ${res.interpreted_as}` : String(res.reason ?? 'not counted'), runId: run.id };
 }

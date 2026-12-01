@@ -24,8 +24,12 @@ const num = (s: string) => (/^\d+$/.test(s) ? parseInt(s, 10) : WORDS[s.toLowerC
 
 const OPT_OUT = /\b(unsubscribe|stop (emailing|messaging|contacting|sending)|stop emails?|remove me|take me off|don'?t (email|contact|message|write to) me|do not (email|contact|message|write to) me|leave me alone|no more emails?|please stop)\b/i;
 const UNCLEAR = /\b(maybe|not sure|unsure|let me check|will check|i'?ll check|might|tentative|possibly|perhaps|depends|will let you know|i'?ll let you know|not certain|can'?t say yet|will see|we'?ll see|tbd|undecided)\b/i;
-const DECLINE = /\b(can'?t make it|cannot make it|can'?t (come|attend|join)|cannot (come|attend|join)|won'?t be able|will not be able|not able to (come|attend|make)|unable to (come|attend|make)|not (coming|attending|going)|will not attend|won'?t attend|won'?t be (there|coming|attending)|decline|regret|sorry,? (but )?i|no,? (thanks|thank you)|have to (pass|skip)|must decline|count me out|i'?m out)\b/i;
-const COMING = /\b(yes|yep|yeah|yup|sure|definitely|count me in|we'?ll be there|i'?ll be there|will be there|will attend|will come|i'?ll come|i'?ll attend|coming|attending|confirm(ed)?|see you|happy to (come|attend)|looking forward|absolutely|i'?m in|we'?re in|rsvp'?d? yes)\b/i;
+const DECLINE = /\b(can'?t make it|cannot make it|can'?t (come|attend|join)|cannot (come|attend|join)|won'?t be able|will not be able|not able to (come|attend|make)|unable to (come|attend|make)|not (coming|attending|going)|will not attend|won'?t attend|won'?t be (there|coming|attending)|decline|regret|not interested|unfortunately|sorry,? (but )?i|no,? (thanks|thank you)|have to (pass|skip)|must decline|count me out|i'?m out)\b/i;
+const COMING = /\b(yes|yep|yeah|yup|sure|definitely|count me in|we'?ll be there|i'?ll be there|will be there|will attend|will come|i'?ll come|i'?ll attend|coming|attending|confirm(ed)?|see you|happy to (come|attend)|looking forward|absolutely|i'?m in|we'?re in|rsvp'?d? yes|can come|can attend|can join|can make it|good news)\b/i;
+const BARE_YES = /^\s*(y|k|ok|okay|yes|yep)[\s.!]*$/i;
+const BARE_NO = /^\s*(n|no|nope)[\s.!]*$/i;
+// A yes that only hedges about an EXTRA guest ("might bring a friend, will confirm") is still a yes.
+const HEDGED_EXTRA = /\b(might|may|maybe|possibly|perhaps|could)\s+(also\s+)?(bring|be bringing|have|take)\b[^.!?\n]*/gi;
 
 const DIETS: [RegExp, string][] = [
   [/\bvegan\b/i, 'vegan'],
@@ -54,6 +58,11 @@ export function plusOnesFromText(t: string): number {
   if (m3) n = Math.max(n, num(m3[3]));
   const m4 = t.match(/\b(we are|we'?re|party of|group of)\s+(\d+|two|three|four|five|six)\b/i);
   if (m4) n = Math.max(n, num(m4[2]) - 1);
+  const m5 = t.match(/\b(\d+|two|three|four|five|six)\s+of us\b/i); if (m5) n = Math.max(n, num(m5[1]) - 1);
+  const m6 = t.match(/\bwe(?:'ll| will)? be\s+(\d+|two|three|four|five|six)\b/i); if (m6) n = Math.max(n, num(m6[1]) - 1);
+  const m7 = t.match(/(?:^|[\s,(])\+\s?(\d+)\b/); if (m7) n = Math.max(n, num(m7[1]));
+  const m9 = t.match(/\b(me|i|myself)\s+(and|\+|&)\s+(my|our)\s+(wife|husband|partner|spouse|girlfriend|boyfriend|friend|colleague|son|daughter|mother|father|mom|dad|date)\b/i); if (m9) n = Math.max(n, 1);
+  const m8 = t.match(/\band\s+(\d+|two|three|four|five|six)\s+(more\s+)?(guests?|friends?|kids?|children|others?|people)\b/i); if (m8) n = Math.max(n, (m2 || m9 ? 1 : 0) + num(m8[1]));
   if (/\bno (plus[- ]?one|guests?)\b|\bnot bringing (anyone|anybody)\b|\bjust me\b|\bonly me\b|\bcoming alone\b/i.test(t)) n = 0;
   return Math.max(0, Math.min(20, n));
 }
@@ -72,7 +81,10 @@ export function classifyRules(text: string): Classification {
   const t = text.slice(0, 4000);
   const base = { plus_ones: 0, dietary: [] as string[], source: 'rules' as const };
   if (OPT_OUT.test(t)) return { intent: 'opt_out', ...base };
-  if (UNCLEAR.test(t)) return { intent: 'unclear', ...base };
+  if (BARE_NO.test(t)) return { intent: 'declined', ...base };
+  if (BARE_YES.test(t)) return { intent: 'coming', plus_ones: 0, dietary: [], source: 'rules' };
+  const core = t.replace(HEDGED_EXTRA, ' ');
+  if (UNCLEAR.test(core)) return { intent: 'unclear', ...base };
   if (DECLINE.test(t)) return { intent: 'declined', ...base };
   if (COMING.test(t)) return { intent: 'coming', plus_ones: plusOnesFromText(t), dietary: dietaryFromText(t), source: 'rules' };
   return { intent: 'unclear', ...base };

@@ -74,3 +74,19 @@ describe('regression EV-D1: an accepted reply is acknowledged at once, even when
     expect(await acks(db, id)).toHaveLength(0);
   });
 });
+
+describe('a live guest who replies after close', () => {
+  it('is told once that replies had closed and pointed to the host; nothing changes for the seat', async () => {
+    const db = await mkDb(); const r = rig(db);
+    const id = await startRun(db, live({ rsvp_window_minutes: 10 }), [guest(1)], t0, r.deps);
+    r.reading.set('yes', { intent: 'coming', plus_ones: 0, dietary: [], source: 'gemini' });
+    await tickRun(db, await runRow(db, id), at(700), r.deps);
+    const a: any = await handleReply(db, { runId: id, from: 'g1@example.com', body: 'yes' }, at(800), r.deps);
+    await handleReply(db, { runId: id, from: 'g1@example.com', body: 'yes please' }, at(900), r.deps);
+    expect(a.accepted).toBe(false);
+    const late = await emails(db, id, `AND kind='late'`);
+    expect(late).toHaveLength(1);
+    expect(late[0].body).toMatch(/Replies had already closed/);
+    expect(late[0].body).toMatch(/host@example\.com|rahulmp458@gmail\.com/);
+  });
+});

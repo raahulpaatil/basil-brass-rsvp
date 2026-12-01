@@ -17,6 +17,8 @@ export const defaultDeps: Deps = { deliver: deliverEmail, classify: classifyRepl
 
 const MAX_REMINDERS = 2;
 const MAX_ATTEMPTS = 3; // outbound delivery attempts per email
+const GMAIL_DAILY_CAP = 450; // a personal Gmail account allows about 500 recipients a day; guest mail waits for tomorrow rather than failing, host mail is always allowed
+const HOST_KINDS = ['final', 'escalation', 'problem'];
 const MAX_REVIEWS = 4; // second-look attempts per fallback-read reply
 const RETRY_STEP_S = 15; // a failed email waits attempts x 15 s before its next attempt
 const STUCK_S = 120; // an email "sending" for longer than this is assumed to belong to a crashed request
@@ -58,7 +60,7 @@ async function enqueue(db: Db, msgs: Outgoing[]): Promise<number[]> {
 
 // An email is stale when sending it would be wrong now. Used both to cancel queued/failed rows and, atomically, at claim time.
 const STALE = `(
-  (e.kind IN ('invite','reminder','clarify','waitlist','ack') AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status='optout'))
+  (e.kind IN ('invite','reminder','clarify','waitlist','ack','late') AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status='optout'))
   OR (e.kind = 'reminder' AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status <> 'pending'))
   OR (e.kind = 'clarify' AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status <> 'unclear'))
   OR (e.kind IN ('invite','reminder','clarify','ack') AND EXISTS (SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status <> 'open')) )`;
@@ -94,6 +96,14 @@ export async function drainOutbox(db: Db, deps: Deps, now: Date, opts: DrainOpts
     [nowIso, MAX_ATTEMPTS, runId, ids, RETRY_STEP_S, STUCK_S, opts.limit ?? 60],
   );
   const result = { sent: 0, failed: 0 };
+  let batch = rows as Row[];
+  let width = 5;
+  if (emailMode() === 'gmail') {
+    width = 2; // Gmail allows about 2.5 sends a second
+    const used = Number((await db.query(`SELECT count(*)::int AS n FROM emails WHERE direction='out' AND status='sent' AND created_at > $1::timestamptz - interval '24 hours'`, [nowIso]))[0]?.n ?? 0);
+    let room = Math.max(0, GMAIL_DAILY_CAP - used);
+    batch = rows.filter((m) => { if (HOST_KINDS.includes(String(m.kind))) return true; if (room > 0) { room--; return true; } return false; });
+  }
   const work = async (m: Row) => {
     // The claim itself re-checks that the email is still wanted, so a reply that lands after selection stops the send.
     const claimed = await db.query(
@@ -109,9 +119,9 @@ export async function drainOutbox(db: Db, deps: Deps, now: Date, opts: DrainOpts
     await db.query(`UPDATE emails SET status=$2, error=$3 WHERE id=$1 AND status='sending'`, [m.id, res.status === 'failed' ? 'failed' : res.status, res.error]);
     if (res.status === 'failed') result.failed++; else result.sent++;
   };
-  for (let i = 0; i < rows.length; i += 5) {
+  for (let i = 0; i < batch.length; i += width) {
     if (opts.deadline && Date.now() > opts.deadline) break;
-    await Promise.all(rows.slice(i, i + 5).map(work));
+    await Promise.all(batch.slice(i, i + width).map(work));
   }
   return result;
 }
@@ -202,6 +212,8 @@ export interface ReplyInput {
   guestId?: string;
   from?: string;
   body: string;
+  /** When the message really arrived (a mailbox poll can be minutes later). A reply that arrived before the window closed counts. */
+  arrivedAt?: Date;
 }
 
 async function findRun(db: Db, r: { runId?: string; eventId?: string }): Promise<Row | null> {
@@ -298,13 +310,25 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
     return Number(rows[0].id);
   };
 
-  if (run.status !== 'open' || now.getTime() >= d(run.closes_at)!.getTime()) {
+  if (run.status !== 'open' || (input.arrivedAt ?? now).getTime() >= d(run.closes_at)!.getTime()) {
     await log('ignored_window_closed');
+    if (isLiveRun(run) && body.trim()) {
+      const ids = await enqueue(db, [{ runId: run.id, guestId: gid, kind: 'late', to: guest.email, subject: `[${run.event_id}] Your reply to ${run.event_name}`, body: T.lateBody({ name: guest.name, eventName: run.event_name, hostEmail: run.host_email }) }]);
+      if (ids.length) await drainOutbox(db, deps, now, { ids });
+    }
     return { ok: true, accepted: false, reason: 'The RSVP window has closed. This reply was recorded but not counted.', guest_id: gid };
   }
   if (guest.status === 'optout') {
     await log('ignored_opted_out');
     return { ok: true, accepted: false, reason: 'This guest asked not to be contacted.', guest_id: gid };
+  }
+
+  // The same text arriving twice within minutes is a double delivery, not a second answer (a repeated "maybe" must not become a decline).
+  const norm = body.toLowerCase().replace(/\s+/g, ' ').trim();
+  const prev = await db.query(`SELECT body FROM emails WHERE run_id=$1 AND guest_id=$2 AND direction='in' AND status IN (${COUNTED}) AND received_at > $3::timestamptz - interval '5 minutes' ORDER BY id DESC LIMIT 1`, [run.id, gid, iso(now)]);
+  if (prev.length && String(prev[0].body ?? '').toLowerCase().replace(/\s+/g, ' ').trim() === norm) {
+    await log('ignored_duplicate');
+    return { ok: true, accepted: false, reason: 'This is the same reply as the one just before it, so it was counted once.', guest_id: gid };
   }
 
   // Reserve the reply BEFORE the slow model call. Its row id fixes its place in arrival order, so a slow older reply can
@@ -567,6 +591,7 @@ export async function tickRun(db: Db, run: Row, now: Date, deps: Deps = defaultD
     // Closing needs time to finish. If this request has none left, the run simply closes on the next tick.
     if (left(opts.deadline) < CLOSE_RESERVE_MS) return;
     // A reply that arrived before the deadline and is still being read decides its guest's seat: wait for it (at most PENDING_READ_STALE_S).
+    if (isLiveRun(run)) { try { await pollInbox(db, now, deps, { force: true, deadline: opts.deadline === undefined ? Date.now() + 15_000 : opts.deadline - CLOSE_RESERVE_MS }); } catch { /* the close must not depend on the mailbox */ } } // last look at the mailbox: replies that arrived in time count
     if (await readsInFlight(db, run.id, now)) return;
     // One last bounded second look, so a recovered model (not a stale guess) decides the seats.
     await reviewFlaggedReplies(db, now, deps, { runId: run.id, force: true, limit: 20, deadline: opts.deadline === undefined ? Date.now() + 20_000 : opts.deadline - CLOSE_RESERVE_MS });

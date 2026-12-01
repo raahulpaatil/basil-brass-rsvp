@@ -76,3 +76,7 @@ export const ackBody = (a: { name: string; eventName: string; coming: boolean; s
     (a.dietary.length ? ` We've noted the dietary requirements: ${list(a.dietary)}.` : '') +
     ` We'll confirm your ${a.seats === 1 ? 'seat' : 'seats'} once replies close${left ? ` in ${left}` : ''}. If anything changes before then, just reply to this email.` + SIG;
 };
+
+/** A live guest wrote after replies had closed: say so once, and point to the host, who can still make room. */
+export const lateBody = (a: { name: string; eventName: string; hostEmail?: string }) =>
+  `Dear ${firstName(a.name)},\n\nThanks for your reply about ${a.eventName}. Replies had already closed, so we couldn't count it and your seat status is unchanged. If your plans have changed, please contact the host${a.hostEmail ? ` at ${a.hostEmail}` : ''} directly.` + SIG;

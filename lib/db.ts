@@ -148,6 +148,8 @@ const ONCE_INDEX2 = `CREATE UNIQUE INDEX IF NOT EXISTS emails_once_idx2 ON email
 // One immediate acknowledgement per accepted reply (live events), keyed by the reply it answers.
 const ONCE_INDEX3 = `CREATE UNIQUE INDEX IF NOT EXISTS emails_ack_idx ON emails (run_id, ack_for) WHERE kind = 'ack'`;
 
+const ONCE_INDEX4 = `CREATE UNIQUE INDEX IF NOT EXISTS emails_late_idx ON emails (run_id, (coalesce(guest_id, '')), kind) WHERE direction = 'out' AND kind = 'late'`;
+
 const ready = new WeakSet<Db>();
 export async function ensureSchema(db: Db) {
   if (ready.has(db)) return;
@@ -156,5 +158,6 @@ export async function ensureSchema(db: Db) {
   try { await db.query(ONCE_INDEX); } catch (e) { console.error('once-index not created', String(e).slice(0, 120)); }
   try { await db.query(ONCE_INDEX2); } catch (e) { console.error('once-index2 not created', String(e).slice(0, 120)); }
   try { await db.query(ONCE_INDEX3); } catch (e) { console.error('ack-index not created', String(e).slice(0, 120)); }
+  try { await db.query(ONCE_INDEX4); } catch (e) { console.error('late-index not created', String(e).slice(0, 120)); }
   ready.add(db);
 }

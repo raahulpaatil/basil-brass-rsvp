@@ -117,9 +117,19 @@ export async function alreadySent(ref: string): Promise<boolean> {
   return Array.isArray(j.messages) && j.messages.length > 0;
 }
 
-export async function listInboxIds(max = 25): Promise<string[]> {
-  const j = await api(`/messages?${new URLSearchParams({ q: 'in:inbox newer_than:3d', maxResults: String(max) })}`);
-  return (j.messages ?? []).map((x: any) => String(x.id));
+/** Newest first, across pages, so a burst of replies (a big guest list answering at once) is never cut off at the first page. */
+export async function listInboxIds(max = 25, pages = 1): Promise<string[]> {
+  const out: string[] = [];
+  let token: string | undefined;
+  for (let i = 0; i < pages; i++) {
+    const params = new URLSearchParams({ q: 'in:inbox newer_than:3d', maxResults: String(max) });
+    if (token) params.set('pageToken', token);
+    const j = await api(`/messages?${params}`);
+    out.push(...(j.messages ?? []).map((x: any) => String(x.id)));
+    token = j.nextPageToken;
+    if (!token) break;
+  }
+  return out;
 }
 
 export async function getMessage(id: string): Promise<GmailMsg> {

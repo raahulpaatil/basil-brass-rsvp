@@ -35,6 +35,7 @@ export function foldReplies(replies: ReplyRec[], baseline?: GuestState): GuestSt
       s.status = 'optout'; s.plus_ones = 0; s.dietary = [];
     } else if (r.intent === 'declined') {
       s.status = 'declined'; s.plus_ones = 0; s.dietary = [];
+      s.replied_at = null; // a later yes queues from that later reply, not from the first one
     } else if (r.intent === 'coming') {
       s.status = 'coming'; s.plus_ones = r.plus_ones; s.dietary = r.dietary;
       s.replied_at = s.replied_at ?? r.received_at;
