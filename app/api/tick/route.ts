@@ -1,7 +1,7 @@
 import { after } from 'next/server';
 import { getDb } from '@/lib/db';
 import { tickAll } from '@/lib/engine';
-import { claimChainSlot, logTick, needsChain, recentTicks } from '@/lib/chain';
+import { claimChainSlot, logTick, needsChain, noteTick, recentTicks } from '@/lib/chain';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -26,18 +26,22 @@ async function run(req: Request) {
     const db = getDb();
     let n = 0; let tickError: unknown = null;
     try { n = await tickAll(db, new Date()); } catch (e) { tickError = e; console.error('tick work failed', e); }
-    await logTick(db, source, n).catch(() => {});
+    const tickId = await logTick(db, source, n).catch(() => 0);
     let chained = false;
     try {
-      if ((await needsChain(db, new Date())) && (await claimChainSlot(db, new Date()))) {
+      const needed = await needsChain(db, new Date());
+      const claimed = needed && (await claimChainSlot(db, new Date()));
+      if (tickId) await noteTick(db, tickId, !needed ? 'no work due' : !claimed ? 'slot taken' : 'next hop scheduled').catch(() => {});
+      if (needed && claimed) {
         chained = true;
         const origin = url.origin;
         after(async () => {
           await new Promise((r) => setTimeout(r, Math.max(0, HOP_MS - (Date.now() - started))));
+          if (tickId) await noteTick(db, tickId, 'next hop scheduled; firing request').catch(() => {});
           for (let i = 0; i < 3; i++) { const ok = await fetch(`${origin}/api/tick`, { method: 'POST', headers: { 'x-tick-source': 'chain' }, signal: AbortSignal.timeout(12_000) }).then((r) => r.ok || r.status < 500).catch(() => false); if (ok) break; await new Promise((r) => setTimeout(r, 2000)); }
         });
       }
-    } catch (e) { console.error('chain scheduling failed', e); }
+    } catch (e) { console.error('chain scheduling failed', e); if (tickId) await noteTick(db, tickId, 'scheduling error: ' + String((e as Error)?.message ?? e)).catch(() => {}); }
     if (tickError) return Response.json({ ok: false, next_tick_scheduled: chained }, { status: 500 });
     return Response.json({ ok: true, open_runs_checked: n, at: new Date().toISOString(), source, next_tick_scheduled: chained });
   } catch (e) {

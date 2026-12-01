@@ -118,6 +118,7 @@ const SCHEMA = [
     source text NOT NULL,
     open_runs integer NOT NULL DEFAULT 0
   )`,
+  `ALTER TABLE tick_log ADD COLUMN IF NOT EXISTS note text`,
   `CREATE INDEX IF NOT EXISTS emails_run_idx ON emails (run_id, id)`,
   `CREATE INDEX IF NOT EXISTS runs_event_idx ON runs (event_id, created_at)`,
 ];

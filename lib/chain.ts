@@ -12,15 +12,21 @@ const KEEP = 300;
 const SLOT_GAP_S = 40;
 const HORIZON_H = 6;
 
-export async function logTick(db: Db, source: string, openRuns: number, now: Date = new Date()) {
+export async function logTick(db: Db, source: string, openRuns: number, now: Date = new Date(), note: string | null = null): Promise<number> {
   await ensureSchema(db);
-  await db.query(`INSERT INTO tick_log (at, source, open_runs) VALUES ($1::timestamptz, $2, $3)`, [now.toISOString(), source.slice(0, 40), openRuns]);
+  const r = await db.query(`INSERT INTO tick_log (at, source, open_runs, note) VALUES ($1::timestamptz, $2, $3, $4) RETURNING id`, [now.toISOString(), source.slice(0, 40), openRuns, note]);
   await db.query(`DELETE FROM tick_log WHERE id <= (SELECT max(id) FROM tick_log) - $1`, [KEEP]);
+  return Number(r[0]?.id ?? 0);
+}
+
+/** Record what the tick decided about scheduling its successor (diagnostics for the status view). */
+export async function noteTick(db: Db, id: number, note: string) {
+  await db.query(`UPDATE tick_log SET note = $2 WHERE id = $1`, [id, note.slice(0, 120)]);
 }
 
 export async function recentTicks(db: Db, n = 15) {
   await ensureSchema(db);
-  return db.query(`SELECT at, source, open_runs FROM tick_log ORDER BY id DESC LIMIT $1`, [n]);
+  return db.query(`SELECT at, source, open_runs, note FROM tick_log ORDER BY id DESC LIMIT $1`, [n]);
 }
 
 /** Is there work that should be checked every minute? Open events closing within six hours, or a closed event whose report is still owed. */
