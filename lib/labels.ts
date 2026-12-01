@@ -21,7 +21,7 @@ export function emailStatusLabel(e: MailLike, mode: 'log' | 'resend'): string {
       case 'pending_read': return 'Received, being read';
       case 'received': return 'Received';
       case 'needs_review': return 'Read by fallback rules; second look pending';
-      case 'reviewed': return 'Re-read by Gemini';
+      case 'reviewed': return 'Re-read by AI';
       case 'review_failed': return 'Fallback reading kept (second look failed)';
       case 'review_expired': return 'Fallback reading kept (window closed before a second look)';
       case 'ignored_window_closed': return 'Ignored: window closed';
