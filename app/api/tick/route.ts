@@ -1,13 +1,14 @@
 import { after } from 'next/server';
 import { getDb } from '@/lib/db';
 import { tickAll } from '@/lib/engine';
-import { claimChainSlot, logTick, needsChain, noteTick, recentTicks } from '@/lib/chain';
+import { claimChainSlot, logTick, needsChain, noteTick, recentTicks, runChainLoop } from '@/lib/chain';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 300;
 
-const HOP_MS = 50_000; // the next hop is scheduled about a minute after this one started
+const HOP_MS = 270_000;      // one hop lives about 4.5 minutes and ticks every 30 s on its own, then hands over (Vercel allows 300 s)
+const LOCAL_TICK_MS = 30_000;
 
 /**
  * Sends due reminders, picks up guest replies and closes windows. Safe to call as often as you like: it only acts on what is due.
@@ -36,17 +37,18 @@ async function run(req: Request) {
         chained = true;
         const origin = url.origin;
         after(async () => {
-          await new Promise((r) => setTimeout(r, Math.max(0, HOP_MS - (Date.now() - started))));
-          if (tickId) await noteTick(db, tickId, 'next hop scheduled; firing request').catch(() => {});
-          for (let i = 0; i < 3; i++) {
-            let status = 'error';
-            const ok = await fetch(`${origin}/api/tick`, { method: 'POST', headers: { 'x-tick-source': 'chain' }, signal: AbortSignal.timeout(12_000) })
-              .then(async (r) => { status = `HTTP ${r.status}${r.ok ? '' : ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 60)}`; return r.ok || r.status < 500; })
-              .catch((e) => { status = 'fetch failed: ' + String((e as Error)?.message ?? e).slice(0, 60); return false; });
-            if (tickId) await noteTick(db, tickId, `hop request attempt ${i + 1}: ${status}`).catch(() => {});
-            if (ok) break;
-            await new Promise((r) => setTimeout(r, 2000));
-          }
+          if (tickId) await noteTick(db, tickId, 'long-lived hop started').catch(() => {});
+          await runChainLoop(db, {
+            now: () => new Date(),
+            sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+            tick: () => tickAll(db, new Date()),
+            handover: async () => {
+              let status = 'error';
+              await fetch(`${origin}/api/tick`, { method: 'POST', headers: { 'x-tick-source': 'chain' }, signal: AbortSignal.timeout(12_000) })
+                .then((r) => { status = `HTTP ${r.status}`; }).catch((e) => { status = 'fetch failed: ' + String((e as Error)?.message ?? e).slice(0, 60); });
+              if (tickId) await noteTick(db, tickId, `handover to next hop: ${status}`).catch(() => {});
+            },
+          }, { startedAt: started, intervalMs: LOCAL_TICK_MS, durationMs: HOP_MS });
         });
       }
     } catch (e) { console.error('chain scheduling failed', e); if (tickId) await noteTick(db, tickId, 'scheduling error: ' + String((e as Error)?.message ?? e)).catch(() => {}); }

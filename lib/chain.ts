@@ -59,3 +59,24 @@ export async function tickIsStale(db: Db, now: Date, seconds: number): Promise<b
   const r = await db.query(`SELECT 1 FROM tick_log WHERE at > $1::timestamptz - make_interval(secs => $2) LIMIT 1`, [now.toISOString(), seconds]);
   return r.length === 0;
 }
+
+export interface LoopEnv { now: () => Date; sleep: (ms: number) => Promise<void>; tick: () => Promise<number>; handover: () => Promise<void> }
+/**
+ * One long-lived hop. Instead of one tick per invocation (and an HTTP call per tick, which Vercel's loop protection cuts off
+ * after three links), this invocation keeps ticking by itself every `intervalMs` until its time is up, and only then makes ONE
+ * request to start the next hop. Each local tick refreshes the chain slot, so no second chain can start meanwhile.
+ */
+export async function runChainLoop(db: Db, env: LoopEnv, o: { startedAt: number; intervalMs: number; durationMs: number }) {
+  const end = o.startedAt + o.durationMs;
+  let next = o.startedAt + o.intervalMs;
+  while (next < end) {
+    await env.sleep(Math.max(0, next - env.now().getTime()));
+    if (!(await needsChain(db, env.now()))) return;                 // nothing due soon: stop (a page view, upload or pinger restarts it)
+    let n = 0; let note = 'local tick';
+    try { n = await env.tick(); } catch (e) { note = 'local tick failed: ' + String((e as Error)?.message ?? e).slice(0, 80); }   // one failed tick never ends the loop
+    await logTick(db, 'chain', n, env.now(), note);
+    await db.query(`UPDATE poll_state SET last_at = $1::timestamptz WHERE id = 'chain'`, [env.now().toISOString()]);
+    next += o.intervalMs;
+  }
+  if (await needsChain(db, env.now())) await env.handover();
+}
