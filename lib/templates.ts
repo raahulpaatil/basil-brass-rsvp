@@ -65,3 +65,14 @@ export const finalLiveBody = (a: { eventName: string; total: number; capacity: n
 export const problemBody = (a: { errors: string[] }) =>
   `Dear host,\n\nWe couldn't start your event because of ` + (a.errors.length === 1 ? `a problem with the guest list file: ${a.errors[0]}` : `these problems with the guest list file:\n\n${a.errors.map((e) => '- ' + e).join('\n')}`) +
   `\n\nNo emails were sent to any guest. Once the file is fixed, upload it again and the invitations will go out.` + SIG;
+
+/** Sent right after an accepted reply (live events). Seats are only final when replies close, so this says what we recorded and when the confirmation follows. */
+export const ackBody = (a: { name: string; eventName: string; coming: boolean; seats: number; dietary: string[]; minutesLeft?: number }) => {
+  const left = within(a.minutesLeft);
+  if (!a.coming) return `Dear ${firstName(a.name)},\n\nThanks for letting us know you can't make it to ${a.eventName}. We've noted it.` + SIG;
+  const guests = a.seats - 1;
+  return `Dear ${firstName(a.name)},\n\nThanks, we've got your RSVP for ${a.eventName}: ` +
+    (guests > 0 ? `you and ${plural(guests, 'guest', 'guests')}, ${a.seats} seats in all.` : `one seat for you.`) +
+    (a.dietary.length ? ` We've noted the dietary requirements: ${list(a.dietary)}.` : '') +
+    ` We'll confirm your ${a.seats === 1 ? 'seat' : 'seats'} once replies close${left ? ` in ${left}` : ''}. If anything changes before then, just reply to this email.` + SIG;
+};

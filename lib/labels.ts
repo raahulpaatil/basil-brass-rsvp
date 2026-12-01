@@ -64,7 +64,7 @@ export function isTestEvent(r: { event_id?: unknown; event_name?: unknown; creat
   return Number.isFinite(t) && t < RELEASE_CUTOFF;
 }
 
-const KINDS: Record<string, string> = { invite: 'Invitation', reminder: 'Reminder', clarify: 'Clarification request', waitlist: 'Waitlist notice', confirmed: 'Confirmation', not_attending: 'Not-attending notice', escalation: 'VIP escalation', final: 'Final report', problem: 'Problem notice' };
+const KINDS: Record<string, string> = { invite: 'Invitation', reminder: 'Reminder', clarify: 'Clarification request', waitlist: 'Waitlist notice', ack: 'Reply received', confirmed: 'Confirmation', not_attending: 'Not-attending notice', escalation: 'VIP escalation', final: 'Final report', problem: 'Problem notice' };
 export const kindLabel = (k: string): string => KINDS[k] ?? 'Message';
 
 const INTENTS: Record<string, string> = { coming: 'Coming', declined: 'Declined', opt_out: 'Opted out', unclear: 'Unclear' };

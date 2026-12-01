@@ -58,10 +58,10 @@ async function enqueue(db: Db, msgs: Outgoing[]): Promise<number[]> {
 
 // An email is stale when sending it would be wrong now. Used both to cancel queued/failed rows and, atomically, at claim time.
 const STALE = `(
-  (e.kind IN ('invite','reminder','clarify','waitlist') AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status='optout'))
+  (e.kind IN ('invite','reminder','clarify','waitlist','ack') AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status='optout'))
   OR (e.kind = 'reminder' AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status <> 'pending'))
   OR (e.kind = 'clarify' AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status <> 'unclear'))
-  OR (e.kind IN ('invite','reminder','clarify') AND EXISTS (SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status <> 'open')) )`;
+  OR (e.kind IN ('invite','reminder','clarify','ack') AND EXISTS (SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status <> 'open')) )`;
 const STALE_REASON = `CASE
   WHEN EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status='optout') THEN 'guest opted out'
   WHEN EXISTS (SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status <> 'open') THEN 'RSVP window closed'
@@ -336,6 +336,7 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
     return { ok: true, accepted: false, reason: 'The RSVP window closed at the same moment this reply arrived, so it was recorded but not counted.', guest_id: gid };
   }
   await ensureClarification(db, deps, run.id, gid, now);
+  try { await ensureAcks(db, deps, run.id, now); } catch (e) { console.error('ack failed', e); }
   return {
     ok: true,
     accepted: true,
@@ -349,6 +350,39 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
     ...(cls.retry_after_s ? { retry_after_s: cls.retry_after_s } : {}),
     ...(needsReview ? { review: 'pending' } : {}),
   };
+}
+
+/**
+ * Live events: a guest whose latest accepted reply says yes or no gets one immediate acknowledgement, whatever read it (language
+ * model or fallback rules) and whatever state the second look is in. Exactly one per reply (unique on the reply id), so it is safe
+ * to call from the reply path and from every tick: a missed one is simply made up on the next call.
+ */
+export async function ensureAcks(db: Db, deps: Deps, runId: string, now: Date) {
+  const run = (await db.query(`SELECT * FROM runs WHERE id=$1`, [runId]))[0];
+  if (!run || run.status !== 'open' || !isLiveRun(run)) return;
+  const rows = await db.query(
+    `SELECT DISTINCT ON (e.guest_id) e.id, e.guest_id, e.plus_ones, g.name, g.email, g.status, g.plus_ones AS g_plus, g.dietary AS g_diet
+       FROM emails e JOIN guests g ON g.run_id=e.run_id AND g.guest_id=e.guest_id
+      WHERE e.run_id=$1 AND e.direction='in' AND e.intent IS NOT NULL AND e.status IN (${COUNTED})
+      ORDER BY e.guest_id, e.id DESC`,
+    [runId],
+  );
+  const mins = (new Date(String(run.closes_at)).getTime() - now.getTime()) / 60_000;
+  const todo = rows.filter((r) => r.status === 'coming' || r.status === 'declined');
+  if (!todo.length) return;
+  const params: unknown[] = [];
+  const tuples = todo.map((r, i) => {
+    let diet: string[] = []; try { diet = JSON.parse(r.g_diet || '[]'); } catch { /* none */ }
+    const body = T.ackBody({ name: r.name, eventName: run.event_name, coming: r.status === 'coming', seats: 1 + (Number(r.g_plus) || 0), dietary: r.status === 'coming' ? diet : [], minutesLeft: mins });
+    const b = i * 6;
+    params.push(runId, r.guest_id, r.email, `[${run.event_id}] Got your RSVP: ${run.event_name}`, body, r.id);
+    return `($${b + 1},$${b + 2},'out','ack',$${b + 3},$${b + 4},$${b + 5},'queued',0,$${b + 6})`;
+  });
+  const ins = await db.query(
+    `INSERT INTO emails (run_id, guest_id, direction, kind, to_addr, subject, body, status, attempts, ack_for) VALUES ${tuples.join(',')} ON CONFLICT DO NOTHING RETURNING id`,
+    params,
+  );
+  if (ins.length) await drainOutbox(db, deps, now, { runId, ids: ins.map((x) => Number(x.id)) });
 }
 
 /* ================= second look at fallback-read replies, and recovery of unfinished reads ================= */
@@ -540,6 +574,7 @@ export async function tickRun(db: Db, run: Row, now: Date, deps: Deps = defaultD
     await closeRun(db, run, now, deps, opts);
     return;
   }
+  try { await ensureAcks(db, deps, run.id, now); } catch (e) { console.error('ack failed', e); }
   const gap = minutes(Number(run.reminder_gap_minutes));
   const rows = await db.query(`SELECT * FROM guests WHERE run_id=$1 AND status='pending' AND reminders_sent < $2 ORDER BY position`, [run.id, MAX_REMINDERS]);
   for (const g of rows) {

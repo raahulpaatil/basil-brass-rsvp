@@ -87,11 +87,11 @@ describe('rehearsal: declined guests get no reminders', () => {
     reply(addr(1), 'Sorry, I cannot make it'); reply(addr(2), 'Yes, I will be there');
     await pollInbox(db, at(60), deps);
     for (const min of [5, 9, 13, 17, 25, 33]) await tickRun(db, await runRow(db, id), at(min * 60), deps);
-    expect(await kindsFor(db, id, 'G001')).toEqual(['invite']);              // declined: invitation only
-    expect(await kindsFor(db, id, 'G002')).toEqual(['invite']);              // accepted: invitation only
+    expect(await kindsFor(db, id, 'G001')).toEqual(['invite', 'ack']);              // declined: invitation only
+    expect(await kindsFor(db, id, 'G002')).toEqual(['invite', 'ack']);              // accepted: invitation only
     expect(await kindsFor(db, id, 'G003')).toEqual(['invite', 'reminder', 'reminder']); // silent: two reminders, no more
     expect(mailTo(addr(3)).filter((m) => /Reminder/.test(m.subject))).toHaveLength(2);
-    expect(mailTo(addr(1))).toHaveLength(1);
+    expect(mailTo(addr(1)).map((m) => m.subject)).toEqual([expect.stringMatching(/Please RSVP/), expect.stringMatching(/Got your RSVP/)]); // a decline is acknowledged once, nothing more
   });
 });
 
