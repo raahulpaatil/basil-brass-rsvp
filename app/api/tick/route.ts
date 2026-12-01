@@ -38,7 +38,15 @@ async function run(req: Request) {
         after(async () => {
           await new Promise((r) => setTimeout(r, Math.max(0, HOP_MS - (Date.now() - started))));
           if (tickId) await noteTick(db, tickId, 'next hop scheduled; firing request').catch(() => {});
-          for (let i = 0; i < 3; i++) { const ok = await fetch(`${origin}/api/tick`, { method: 'POST', headers: { 'x-tick-source': 'chain' }, signal: AbortSignal.timeout(12_000) }).then((r) => r.ok || r.status < 500).catch(() => false); if (ok) break; await new Promise((r) => setTimeout(r, 2000)); }
+          for (let i = 0; i < 3; i++) {
+            let status = 'error';
+            const ok = await fetch(`${origin}/api/tick`, { method: 'POST', headers: { 'x-tick-source': 'chain' }, signal: AbortSignal.timeout(12_000) })
+              .then(async (r) => { status = `HTTP ${r.status}${r.ok ? '' : ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 60)}`; return r.ok || r.status < 500; })
+              .catch((e) => { status = 'fetch failed: ' + String((e as Error)?.message ?? e).slice(0, 60); return false; });
+            if (tickId) await noteTick(db, tickId, `hop request attempt ${i + 1}: ${status}`).catch(() => {});
+            if (ok) break;
+            await new Promise((r) => setTimeout(r, 2000));
+          }
         });
       }
     } catch (e) { console.error('chain scheduling failed', e); if (tickId) await noteTick(db, tickId, 'scheduling error: ' + String((e as Error)?.message ?? e)).catch(() => {}); }
