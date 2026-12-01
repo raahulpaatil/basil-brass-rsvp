@@ -237,6 +237,31 @@ describe('real-email journey (against a fake Gmail)', () => {
     expect(Object.fromEntries(seen.map((r) => [r.message_id, r.status]))).toMatchObject({ s1: 'ignored', s2: 'ignored', s3: 'unmatched', s4: 'ignored', s5: 'accepted' });
   });
 
+  it('a genuine reply from an agent mail platform (Auto-Submitted: auto-generated) is accepted, but out-of-office replies are not', async () => {
+    const { db, id } = await liveRun();
+    put('ag1', 'asha.guest@gmail.com', '[LIVE-01] Please RSVP: Rooftop Supper', 'Yes, bringing 1 guest', { 'Auto-Submitted': 'auto-generated', 'X-Auto-Response-Suppress': 'All' });
+    put('ag2', 'bilal.guest@gmail.com', 'Out of office: [LIVE-01] Please RSVP', 'I am away until Monday');
+    put('ag3', 'chitra.guest@gmail.com', 'Re: [LIVE-01] Please RSVP', 'I am away', { 'Auto-Submitted': 'auto-replied' });
+    const res = await pollInbox(db, at(60), liveDeps);
+    expect(res.accepted).toBe(1);
+    expect((await guestRow(db, id, 'G001'))).toMatchObject({ status: 'coming', plus_ones: 1 });
+    expect((await guestRow(db, id, 'G002')).status).toBe('pending');
+    expect((await guestRow(db, id, 'G003')).status).toBe('pending');
+  });
+
+  it('replies wrongly skipped as automatic by the earlier rule are picked up again', async () => {
+    const { db, id } = await liveRun();
+    put('old1', 'asha.guest@gmail.com', '[LIVE-01] Please RSVP', 'Yes, bringing 1 guest', { 'Auto-Submitted': 'auto-generated' });
+    await db.query(`INSERT INTO inbox_seen (message_id, status, detail) VALUES ('old1','ignored','automatic reply')`);
+    const { ensureSchema } = await import('../lib/db');
+    // a fresh process start re-runs the schema/migration step
+    const fresh = { query: db.query.bind(db) };
+    await ensureSchema(fresh as any);
+    const res = await pollInbox(fresh as any, at(60), liveDeps);
+    expect(res.accepted).toBe(1);
+    expect((await guestRow(db, id, 'G001')).status).toBe('coming');
+  });
+
   it('shows a problem instead of silently failing when the inbox cannot be read', async () => {
     const { db, id } = await liveRun();
     (globalThis.fetch as any).mockImplementation(async () => new Response('{"error":"nope"}', { status: 403 }));

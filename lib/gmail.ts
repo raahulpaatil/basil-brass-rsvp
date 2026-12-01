@@ -96,7 +96,10 @@ export function parseMessage(m: any): GmailMsg {
   const from = (hs.from?.match(/<([^>]+)>/)?.[1] ?? hs.from ?? '').trim().toLowerCase();
   let text = findPart(m.payload, 'text/plain') || (m.payload?.body?.data && (m.payload.mimeType ?? 'text/plain') === 'text/plain' ? dec(m.payload.body.data) : '');
   if (!text) text = stripHtml(findPart(m.payload, 'text/html') || dec(m.payload?.body?.data));
-  const auto = (!!hs['auto-submitted'] && hs['auto-submitted'].toLowerCase() !== 'no') || /^(bulk|junk|list)$/i.test(hs.precedence ?? '') || /mailer-daemon|postmaster|no-?reply/i.test(from);
+  // Only genuine out-of-office style replies and bounces count as automatic. Some mail platforms (agent mailboxes) stamp EVERY message
+  // they send with Auto-Submitted: auto-generated, so that value alone is not a reason to skip a guest's reply.
+  const auto = (hs['auto-submitted'] ?? '').toLowerCase().startsWith('auto-replied') || /^(bulk|junk|list)$/i.test(hs.precedence ?? '')
+    || /mailer-daemon|postmaster|no-?reply/i.test(from) || /^\s*(automatic reply|auto(matic)?[- ]?reply|out of office|undeliverable|delivery status notification)\b/i.test(hs.subject ?? '');
   return { id: String(m.id), from, subject: hs.subject ?? '', text: text.trim(), messageId: hs['message-id'] ?? '', auto, at: Number(m.internalDate) || 0 };
 }
 

@@ -72,7 +72,7 @@ async function fail(db: Db, out: PollResult, e: unknown): Promise<PollResult> {
 
 async function process(db: Db, msg: GmailMsg, now: Date, deps: Deps, deadline?: number): Promise<{ status: 'accepted' | 'ignored' | 'unmatched'; detail: string; runId?: string }> {
   if (msg.from === gmailAddress()) return { status: 'ignored', detail: 'sent by the host mailbox itself' };
-  if (msg.auto) return { status: 'ignored', detail: 'automatic reply' };
+  if (msg.auto) return { status: 'ignored', detail: 'out-of-office or bounce' };
   if (!msg.from || !msg.text) return { status: 'ignored', detail: 'no sender or no text' };
   const tag = msg.subject.match(/\[([A-Za-z0-9._-]{1,40})\]/)?.[1];
   let run: Record<string, any> | undefined;

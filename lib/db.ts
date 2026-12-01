@@ -125,6 +125,8 @@ const SCHEMA = [
 const MIGRATIONS = [
   `UPDATE guests SET baseline_status=status, baseline_plus_ones=plus_ones, baseline_dietary=dietary, baseline_replied_at=replied_at WHERE baseline_status IS NULL AND applied_rev = 0`,
   `UPDATE guests SET optout_at = COALESCE(optout_at, now()) WHERE status='optout' AND optout_at IS NULL`,
+  // Messages skipped by an earlier, too-broad automatic-mail rule are re-read once (accepted ones are never touched, so nothing double counts).
+  `DELETE FROM inbox_seen WHERE status='ignored' AND detail='automatic reply'`,
   `UPDATE emails SET status='review_expired', note='recorded before v2: reading kept, not re-read' WHERE direction='in' AND status='needs_review' AND intent IS NULL AND received_at IS NULL`,
 ];
 
