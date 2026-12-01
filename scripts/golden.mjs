@@ -364,7 +364,7 @@ const C = [{
     for (const x of NL) {
       const j = await reply(ctx, ctx.runId, `G00${x.g}`, x.text);
       ctx.check(`G00${x.g} read by Gemini, not the fallback rules`, j.source === 'gemini', 'source=gemini', `source=${j.source}${j.llm_note ? ` (${j.llm_note})` : ''}`);
-      if (j.source !== 'gemini' && /429/.test(j.llm_note ?? '')) {
+      if (j.source !== 'gemini' && /429|backing off/.test(j.llm_note ?? '')) {
         // Gemini is rate limited: keep the diagnostic and stop. More natural-language calls would only add load.
         ctx.check('remaining natural-language replies not sent: Gemini is rate limited (429), backing off', false, 'Gemini available', `${j.llm_note}${j.retry_after_s ? `; retry in ~${j.retry_after_s}s` : ''}`);
         return;
