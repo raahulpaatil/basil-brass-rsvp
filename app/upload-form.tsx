@@ -20,7 +20,13 @@ export default function UploadForm() {
       const j = await res.json();
       if (res.ok && j.ok) { window.location.href = j.page_url; return; }
       setErrors(j.errors ?? ['Upload failed.']);
-      setNote(j.host_notified ? 'The host was emailed about this. Nothing was sent to guests.' : 'Nothing was sent to guests.');
+      setNote(
+        (j.host_notified
+          ? j.email_mode === 'log'
+            ? 'A problem email for the host was recorded (demo mode: it was not actually delivered). '
+            : 'The host was emailed about this. '
+          : 'The host email in the file is not valid, so nobody was notified. ') + 'Nothing was sent to guests.',
+      );
     } catch {
       setErrors(['Could not reach the server. Try again.']);
     } finally { setBusy(false); }

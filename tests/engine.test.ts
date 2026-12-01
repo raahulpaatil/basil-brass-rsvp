@@ -10,7 +10,7 @@ async function mkDb(): Promise<Db> {
   const p = new PGlite();
   return { query: async (t, params = []) => (await p.query(t, params)).rows as any[] };
 }
-const deps = () => ({ mailer: { send: async (db: Db, m: any) => { await db.query(`INSERT INTO emails(run_id,guest_id,direction,kind,to_addr,subject,body,status) VALUES($1,$2,'out',$3,$4,$5,$6,'logged')`, [m.runId, m.guestId ?? null, m.kind, m.to, m.subject, m.body]); } }, classify: async (t: string) => rules(t) });
+const deps = () => ({ deliver: async () => ({ status: 'logged' as const, error: null }), classify: async (t: string) => rules(t) });
 const ev = { event_id: 'EV-01', event_name: 'Test', venue_capacity: 3, host_email: 'host@example.com', reminder_gap_minutes: 10, rsvp_window_minutes: 60 };
 const gs = [
   { guest_id: 'G001', name: 'A', email: 'a@example.com', vip: false },

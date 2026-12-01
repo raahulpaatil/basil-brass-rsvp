@@ -1,0 +1,51 @@
+// Schema of the deployed v1 app (commit 5a11c6e), copied verbatim. Used to test upgrading a live database.
+export const LEGACY_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS runs (
+    id text PRIMARY KEY,
+    event_id text NOT NULL,
+    event_name text NOT NULL,
+    capacity integer NOT NULL,
+    host_email text NOT NULL,
+    reminder_gap_minutes double precision NOT NULL,
+    rsvp_window_minutes double precision NOT NULL,
+    status text NOT NULL DEFAULT 'open',
+    started_at timestamptz NOT NULL,
+    closes_at timestamptz NOT NULL,
+    closed_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS guests (
+    run_id text NOT NULL,
+    guest_id text NOT NULL,
+    position integer NOT NULL,
+    name text NOT NULL,
+    email text NOT NULL,
+    vip boolean NOT NULL DEFAULT false,
+    status text NOT NULL DEFAULT 'pending',
+    plus_ones integer NOT NULL DEFAULT 0,
+    dietary text NOT NULL DEFAULT '[]',
+    replied_at timestamptz,
+    first_email_at timestamptz,
+    reminders_sent integer NOT NULL DEFAULT 0,
+    clarifications_sent integer NOT NULL DEFAULT 0,
+    final_status text,
+    final_seats integer,
+    PRIMARY KEY (run_id, guest_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS emails (
+    id bigserial PRIMARY KEY,
+    run_id text,
+    guest_id text,
+    direction text NOT NULL,
+    kind text NOT NULL,
+    to_addr text NOT NULL,
+    subject text NOT NULL,
+    body text NOT NULL,
+    status text NOT NULL,
+    error text,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 1`,
+  `CREATE INDEX IF NOT EXISTS emails_run_idx ON emails (run_id, id)`,
+  `CREATE INDEX IF NOT EXISTS runs_event_idx ON runs (event_id, created_at)`,
+];

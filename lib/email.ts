@@ -1,4 +1,4 @@
-import type { Db } from './db';
+import { sanitize } from './trace';
 
 export interface Outgoing {
   runId: string | null;
@@ -8,14 +8,20 @@ export interface Outgoing {
   subject: string;
   body: string;
 }
-export interface Mailer {
-  send(db: Db, m: Outgoing): Promise<void>;
+
+/** What actually transports a queued email. Injected in tests. Must never throw. */
+export type Deliver = (m: { id: number; to: string; subject: string; body: string }) => Promise<{ status: 'logged' | 'sent' | 'failed'; error: string | null }>;
+
+export function emailMode(): 'log' | 'resend' {
+  return (process.env.EMAIL_MODE || 'log').toLowerCase() === 'resend' ? 'resend' : 'log';
 }
 
-/** Send through Resend when EMAIL_MODE=resend, otherwise just log. Never throws. */
-export async function deliver(m: Pick<Outgoing, 'to' | 'subject' | 'body'>): Promise<{ status: string; error: string | null }> {
-  const mode = (process.env.EMAIL_MODE || 'log').toLowerCase();
-  if (mode !== 'resend') return { status: 'logged', error: null };
+/**
+ * EMAIL_MODE=log (default): nothing leaves the app, the email is only recorded.
+ * EMAIL_MODE=resend: sent through Resend. The email row id is the idempotency key, so a retry after a crash cannot double-send.
+ */
+export const deliverEmail: Deliver = async (m) => {
+  if (emailMode() !== 'resend') return { status: 'logged', error: null };
   const key = process.env.RESEND_API_KEY;
   if (!key) return { status: 'failed', error: 'RESEND_API_KEY is not set' };
   const reroute = process.env.EMAIL_REROUTE_TO?.trim();
@@ -24,24 +30,13 @@ export async function deliver(m: Pick<Outgoing, 'to' | 'subject' | 'body'>): Pro
     const body = reroute ? `[Test mode: originally addressed to ${m.to}]\n\n${m.body}` : m.body;
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, 'Idempotency-Key': `basil-brass-email-${m.id}` },
       body: JSON.stringify({ from: process.env.EMAIL_FROM || 'Basil & Brass Events <onboarding@resend.dev>', to: [to], subject: m.subject, text: body }),
       signal: AbortSignal.timeout(10000),
     });
     if (res.ok) return { status: 'sent', error: null };
-    return { status: 'failed', error: `resend ${res.status}: ${(await res.text()).slice(0, 200)}` };
+    return { status: 'failed', error: sanitize(`resend ${res.status}: ${await res.text()}`, 200) };
   } catch (e) {
-    return { status: 'failed', error: String(e).slice(0, 200) };
+    return { status: 'failed', error: sanitize(e, 200) };
   }
-}
-
-/** Every email is recorded in the `emails` table (visible in the app). EMAIL_MODE=resend also delivers it. */
-export const defaultMailer: Mailer = {
-  async send(db, m) {
-    const r = await deliver(m);
-    await db.query(
-      `INSERT INTO emails (run_id, guest_id, direction, kind, to_addr, subject, body, status, error) VALUES ($1,$2,'out',$3,$4,$5,$6,$7,$8)`,
-      [m.runId, m.guestId ?? null, m.kind, m.to, m.subject, m.body, r.status, r.error],
-    );
-  },
 };

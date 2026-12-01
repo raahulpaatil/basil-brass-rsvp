@@ -1,28 +1,124 @@
 import { type Db, type Row, ensureSchema } from './db';
 import { allocate, type AllocInput, type GuestStatus } from './allocate';
 import { buildFinalReport } from './report';
-import { classifyReply, type Classification } from './classify';
-import { defaultMailer, deliver, type Mailer } from './email';
+import { classifyReply, classifyRules, MIN_CALL_MS, type Classification, type ClassifyOpts } from './classify';
+import { deliverEmail, emailMode, type Deliver, type Outgoing } from './email';
+import { foldReplies, type ReplyRec } from './fold';
 import { parseWorkbook, type EventInfo, type GuestInfo } from './validate';
 
 export interface Deps {
-  mailer: Mailer;
-  classify: (text: string) => Promise<Classification>;
+  deliver: Deliver;
+  classify: (text: string, opts?: ClassifyOpts) => Promise<Classification>;
 }
-export const defaultDeps: Deps = { mailer: defaultMailer, classify: classifyReply };
+export const defaultDeps: Deps = { deliver: deliverEmail, classify: classifyReply };
 
 const MAX_REMINDERS = 2;
-const MAX_CLARIFICATIONS = 1;
+const MAX_ATTEMPTS = 3; // outbound delivery attempts per email
+const MAX_REVIEWS = 4; // second-look attempts per fallback-read reply
+const RETRY_STEP_S = 15; // a failed email waits attempts x 15 s before its next attempt
+const STUCK_S = 120; // an email "sending" for longer than this is assumed to belong to a crashed request
+const REPLY_BUDGET_MS = 14_000;
+const REVIEW_BUDGET_MS = 10_000;
+const COUNTED = `'received','needs_review','reviewed','review_failed','review_expired'`;
+const PENDING_READ_STALE_S = 60; // a reserved reply nobody has finished reading for this long is recovered
+const CLOSE_RESERVE_MS = 2_000; // closing a run needs this much time left, otherwise it waits for the next tick
+const HOME_BUDGET_MS = 8_000;
+const VIEW_BUDGET_MS = 25_000;
+const TICK_BUDGET_MS = 40_000;
+
+/** One shared deadline (absolute epoch ms) is passed down to all nested work. */
+export interface RunOpts { deadline?: number }
+const left = (deadline?: number) => (deadline === undefined ? Infinity : deadline - Date.now());
+
 const d = (x: unknown): Date | null => (x == null ? null : x instanceof Date ? x : new Date(String(x)));
 const minutes = (n: number) => n * 60_000;
 const sig = '\n\nThank you,\nBasil & Brass Events';
+const iso = (x: Date) => x.toISOString();
 
 function fmtMin(m: number): string {
   if (m >= 120 && m % 60 === 0) return `${m / 60} hours`;
   return `${Math.round(m * 10) / 10} minutes`;
 }
 
-/* ---------- start a run ---------- */
+/* ================= outbox: queue, deliver with bounded retries, cancel what went stale ================= */
+
+/** Queue emails in one statement. Kinds that must be sent once (clarify, waitlist, escalation, final) ignore duplicates. Returns the new row ids. */
+async function enqueue(db: Db, msgs: Outgoing[]): Promise<number[]> {
+  if (!msgs.length) return [];
+  const params: unknown[] = [];
+  const tuples = msgs.map((m, i) => {
+    const b = i * 6;
+    params.push(m.runId, m.guestId ?? null, m.kind, m.to, m.subject, m.body);
+    return `($${b + 1},$${b + 2},'out',$${b + 3},$${b + 4},$${b + 5},$${b + 6},'queued',0)`;
+  });
+  const rows = await db.query(
+    `INSERT INTO emails (run_id, guest_id, direction, kind, to_addr, subject, body, status, attempts) VALUES ${tuples.join(',')} ON CONFLICT DO NOTHING RETURNING id`,
+    params,
+  );
+  return rows.map((r) => Number(r.id));
+}
+
+// An email is stale when sending it would be wrong now. Used both to cancel queued/failed rows and, atomically, at claim time.
+const STALE = `(
+  (e.kind IN ('invite','reminder','clarify','waitlist') AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status='optout'))
+  OR (e.kind = 'reminder' AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status <> 'pending'))
+  OR (e.kind = 'clarify' AND EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status <> 'unclear'))
+  OR (e.kind IN ('invite','reminder','clarify') AND EXISTS (SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status <> 'open')) )`;
+const STALE_REASON = `CASE
+  WHEN EXISTS (SELECT 1 FROM guests g WHERE g.run_id=e.run_id AND g.guest_id=e.guest_id AND g.status='optout') THEN 'guest opted out'
+  WHEN EXISTS (SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status <> 'open') THEN 'RSVP window closed'
+  ELSE 'guest already answered' END`;
+
+export interface DrainOpts { runId?: string; ids?: number[]; deadline?: number; limit?: number }
+
+export async function drainOutbox(db: Db, deps: Deps, now: Date, opts: DrainOpts = {}) {
+  const nowIso = iso(now);
+  const runId = opts.runId ?? null;
+  // 1. Stop what is no longer wanted: opt-outs stop all email, reminders stop once the guest answered, nothing goes after close.
+  await db.query(
+    `UPDATE emails e SET status='cancelled', error = ${STALE_REASON}
+     WHERE e.direction='out' AND e.status IN ('queued','failed','sending') AND ($1::text IS NULL OR e.run_id=$1) AND ${STALE}`,
+    [runId],
+  );
+  // 2. A request that died mid-send and has used all its attempts is shown as failed, not stuck forever.
+  await db.query(
+    `UPDATE emails SET status='failed', error='gave up: sending did not finish' WHERE direction='out' AND status='sending' AND attempts >= $2 AND claimed_at <= $1::timestamptz - make_interval(secs => $3)`,
+    [nowIso, MAX_ATTEMPTS, STUCK_S],
+  );
+  const ids = opts.ids?.length ? opts.ids.join(',') : null;
+  const rows = await db.query(
+    `SELECT id, to_addr, subject, body, attempts, status FROM emails
+     WHERE direction='out' AND attempts < $2 AND ($3::text IS NULL OR run_id=$3) AND ($4::text IS NULL OR id::text = ANY(string_to_array($4, ',')))
+       AND ( status='queued'
+          OR (status='failed' AND (claimed_at IS NULL OR claimed_at <= $1::timestamptz - make_interval(secs => attempts * $5)))
+          OR (status='sending' AND claimed_at <= $1::timestamptz - make_interval(secs => $6)) )
+     ORDER BY id LIMIT $7`,
+    [nowIso, MAX_ATTEMPTS, runId, ids, RETRY_STEP_S, STUCK_S, opts.limit ?? 60],
+  );
+  const result = { sent: 0, failed: 0 };
+  const work = async (m: Row) => {
+    // The claim itself re-checks that the email is still wanted, so a reply that lands after selection stops the send.
+    const claimed = await db.query(
+      `UPDATE emails e SET status='sending', attempts = attempts + 1, claimed_at = $2::timestamptz WHERE e.id=$1 AND e.status=$3 AND e.attempts=$4 AND NOT ${STALE} RETURNING e.id`,
+      [m.id, nowIso, m.status, m.attempts],
+    );
+    if (!claimed.length) {
+      await db.query(`UPDATE emails e SET status='cancelled', error = ${STALE_REASON} WHERE e.id=$1 AND e.status IN ('queued','failed','sending') AND ${STALE}`, [m.id]);
+      return; // cancelled as stale, or another request has it
+    }
+    let res: { status: string; error: string | null };
+    try { res = await deps.deliver({ id: Number(m.id), to: m.to_addr, subject: m.subject, body: m.body }); } catch (e) { res = { status: 'failed', error: String(e).slice(0, 200) }; }
+    await db.query(`UPDATE emails SET status=$2, error=$3 WHERE id=$1 AND status='sending'`, [m.id, res.status === 'failed' ? 'failed' : res.status, res.error]);
+    if (res.status === 'failed') result.failed++; else result.sent++;
+  };
+  for (let i = 0; i < rows.length; i += 5) {
+    if (opts.deadline && Date.now() > opts.deadline) break;
+    await Promise.all(rows.slice(i, i + 5).map(work));
+  }
+  return result;
+}
+
+/* ================= start a run ================= */
 
 export async function startRun(db: Db, event: EventInfo, guests: GuestInfo[], now: Date, deps: Deps = defaultDeps): Promise<string> {
   await ensureSchema(db);
@@ -31,32 +127,31 @@ export async function startRun(db: Db, event: EventInfo, guests: GuestInfo[], no
   await db.query(
     `INSERT INTO runs (id, event_id, event_name, capacity, host_email, reminder_gap_minutes, rsvp_window_minutes, status, started_at, closes_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7,'open',$8,$9)`,
-    [runId, event.event_id, event.event_name, event.venue_capacity, event.host_email, event.reminder_gap_minutes, event.rsvp_window_minutes, now.toISOString(), closes.toISOString()],
+    [runId, event.event_id, event.event_name, event.venue_capacity, event.host_email, event.reminder_gap_minutes, event.rsvp_window_minutes, iso(now), iso(closes)],
   );
-  for (let i = 0; i < guests.length; i++) {
-    const g = guests[i];
-    await db.query(
-      `INSERT INTO guests (run_id, guest_id, position, name, email, vip, first_email_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [runId, g.guest_id, i, g.name, g.email, g.vip, now.toISOString()],
-    );
-  }
-  for (const g of guests) {
-    await deps.mailer.send(db, {
-      runId,
-      guestId: g.guest_id,
-      kind: 'invite',
-      to: g.email,
-      subject: `[${event.event_id}] Please RSVP: ${event.event_name}`,
-      body:
-        `Hi ${g.name},\n\nYou are invited to ${event.event_name}. Please reply to this email in your own words and tell us:\n` +
-        `1. Are you coming?\n2. Are you bringing anyone? If yes, how many people?\n3. Do you have any dietary requirements?\n\n` +
-        `We need your reply within ${fmtMin(event.rsvp_window_minutes)}.` + sig,
-    });
-  }
+  const params: unknown[] = [];
+  const tuples = guests.map((g, i) => {
+    const b = i * 7;
+    params.push(runId, g.guest_id, i, g.name, g.email, g.vip, iso(now));
+    return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7})`;
+  });
+  await db.query(`INSERT INTO guests (run_id, guest_id, position, name, email, vip, first_email_at) VALUES ${tuples.join(',')}`, params);
+  const ids = await enqueue(db, guests.map((g) => ({
+    runId,
+    guestId: g.guest_id,
+    kind: 'invite',
+    to: g.email,
+    subject: `[${event.event_id}] Please RSVP: ${event.event_name}`,
+    body:
+      `Hi ${g.name},\n\nYou are invited to ${event.event_name}. Please reply to this email in your own words and tell us:\n` +
+      `1. Are you coming?\n2. Are you bringing anyone? If yes, how many people?\n3. Do you have any dietary requirements?\n\n` +
+      `We need your reply within ${fmtMin(event.rsvp_window_minutes)}.` + sig,
+  })));
+  await drainOutbox(db, deps, now, { ids, deadline: Date.now() + 30_000, limit: ids.length });
   return runId;
 }
 
-/* ---------- upload entry point ---------- */
+/* ================= upload entry point ================= */
 
 export interface UploadResult {
   httpStatus: number;
@@ -65,7 +160,8 @@ export interface UploadResult {
 
 export async function handleUpload(db: Db, buf: Buffer, filename: string, now: Date, deps: Deps = defaultDeps): Promise<UploadResult> {
   await ensureSchema(db);
-  const recent = await db.query(`SELECT count(*)::int AS n FROM runs WHERE created_at > $1::timestamptz`, [new Date(now.getTime() - 10 * 60_000).toISOString()]);
+  const mode = emailMode();
+  const recent = await db.query(`SELECT count(*)::int AS n FROM runs WHERE created_at > $1::timestamptz`, [iso(new Date(now.getTime() - 10 * 60_000))]);
   if (Number(recent[0]?.n ?? 0) >= 60) {
     return { httpStatus: 429, body: { ok: false, errors: ['Too many uploads in the last 10 minutes. Please wait and try again.'] } };
   }
@@ -74,16 +170,17 @@ export async function handleUpload(db: Db, buf: Buffer, filename: string, now: D
     let hostNotified = false;
     if (parsed.hostEmail) {
       const tag = parsed.eventId ? `[${parsed.eventId}] ` : '';
-      await deps.mailer.send(db, {
+      const ids = await enqueue(db, [{
         runId: null,
         kind: 'problem',
         to: parsed.hostEmail,
         subject: `${tag}Problem with your guest list file`,
         body: `We could not start this event because of the following problem(s) in the file you uploaded:\n\n${parsed.errors.map((e) => '- ' + e).join('\n')}\n\nNo emails were sent to any guest. Please fix the file and upload it again.` + sig,
-      });
+      }]);
+      await drainOutbox(db, deps, now, { ids });
       hostNotified = true;
     }
-    return { httpStatus: 400, body: { ok: false, errors: parsed.errors, host_notified: hostNotified, guests_emailed: 0 } };
+    return { httpStatus: 400, body: { ok: false, errors: parsed.errors, host_notified: hostNotified, guests_emailed: 0, email_mode: mode } };
   }
   const runId = await startRun(db, parsed.event, parsed.guests, now, deps);
   return {
@@ -93,14 +190,15 @@ export async function handleUpload(db: Db, buf: Buffer, filename: string, now: D
       run_id: runId,
       event_id: parsed.event.event_id,
       guests: parsed.guests.length,
-      closes_at: new Date(now.getTime() + minutes(parsed.event.rsvp_window_minutes)).toISOString(),
+      closes_at: iso(new Date(now.getTime() + minutes(parsed.event.rsvp_window_minutes))),
+      email_mode: mode,
       status_url: `/api/runs/${runId}`,
       page_url: `/runs/${runId}`,
     },
   };
 }
 
-/* ---------- replies ---------- */
+/* ================= replies ================= */
 
 export interface ReplyInput {
   runId?: string;
@@ -122,7 +220,67 @@ async function findRun(db: Db, r: { runId?: string; eventId?: string }): Promise
   return null;
 }
 
-export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: Deps = defaultDeps) {
+async function recordTrace(db: Db, runId: string, emailId: number, name: string, t: Classification['trace']) {
+  if (!t) return;
+  try {
+    await db.query(`INSERT INTO traces (run_id, email_id, name, status, http_status, error) VALUES ($1,$2,$3,$4,$5,$6)`, [runId, emailId, name, t.status, t.http ?? null, t.error ?? null]);
+  } catch { /* best effort; never block a reply */ }
+}
+
+/**
+ * Guest state is recomputed from the full ordered reply history (arrival order = row id, fixed BEFORE the model is called),
+ * starting from the pre-upgrade baseline for databases that came from v1. It is written only if
+ *  (a) the run is still open (row lock: closing cannot interleave),
+ *  (b) no newer computation has already been written (monotonic revision), and
+ *  (c) the guest has not opted out: an opt-out is permanent (optout_at), whatever any reply row says later.
+ */
+async function recomputeGuest(db: Db, runId: string, guestId: string): Promise<{ written: boolean; runClosed: boolean }> {
+  const rows = await db.query(
+    `SELECT id, rev, intent, plus_ones, dietary, received_at FROM emails WHERE run_id=$1 AND guest_id=$2 AND direction='in' AND intent IS NOT NULL AND status IN (${COUNTED}) ORDER BY id`,
+    [runId, guestId],
+  );
+  if (!rows.length) return { written: false, runClosed: false };
+  const g = (await db.query(`SELECT baseline_status, baseline_plus_ones, baseline_dietary, baseline_replied_at FROM guests WHERE run_id=$1 AND guest_id=$2`, [runId, guestId]))[0];
+  if (!g) return { written: false, runClosed: false };
+  const parseDiet = (x: unknown): string[] => { try { return JSON.parse(String(x || '[]')); } catch { return []; } };
+  const baseline = g.baseline_status && g.baseline_status !== 'pending'
+    ? { status: g.baseline_status, plus_ones: Number(g.baseline_plus_ones) || 0, dietary: parseDiet(g.baseline_dietary), replied_at: d(g.baseline_replied_at) }
+    : undefined;
+  const recs: ReplyRec[] = rows.map((r) => ({ id: Number(r.id), rev: Number(r.rev), intent: r.intent, plus_ones: Number(r.plus_ones) || 0, dietary: parseDiet(r.dietary), received_at: d(r.received_at) ?? new Date(0) }));
+  const s = foldReplies(recs, baseline);
+  const maxRev = Math.max(...recs.map((x) => x.rev));
+  const upd = await db.query(
+    `WITH r AS (SELECT id FROM runs WHERE id=$1 AND status='open' FOR SHARE)
+     UPDATE guests SET
+       status    = CASE WHEN optout_at IS NOT NULL THEN 'optout' ELSE $3 END,
+       plus_ones = CASE WHEN optout_at IS NOT NULL THEN 0 ELSE $4 END,
+       dietary   = CASE WHEN optout_at IS NOT NULL THEN '[]' ELSE $5 END,
+       replied_at = CASE WHEN optout_at IS NOT NULL THEN replied_at ELSE $6::timestamptz END,
+       optout_at = CASE WHEN $3::text = 'optout' THEN COALESCE(optout_at, $8::timestamptz) ELSE optout_at END,
+       applied_rev = $7
+     WHERE run_id=$1 AND guest_id=$2 AND applied_rev <= $7 AND EXISTS (SELECT 1 FROM r) RETURNING guest_id`,
+    [runId, guestId, s.status, s.plus_ones, JSON.stringify(s.dietary), s.replied_at ? iso(s.replied_at) : null, maxRev, iso(new Date())],
+  );
+  if (upd.length) return { written: true, runClosed: false };
+  const run = (await db.query(`SELECT status FROM runs WHERE id=$1`, [runId]))[0];
+  return { written: false, runClosed: !run || run.status !== 'open' };
+}
+
+/** A guest whose answer is unclear gets exactly one clarifying email. Unique per guest, so it can be retried but never duplicated or lost. */
+async function ensureClarification(db: Db, deps: Deps, runId: string, guestId: string, now: Date) {
+  const g = (await db.query(`SELECT g.status, g.name, g.email, r.event_id, r.status AS run_status FROM guests g JOIN runs r ON r.id=g.run_id WHERE g.run_id=$1 AND g.guest_id=$2`, [runId, guestId]))[0];
+  if (!g || g.status !== 'unclear' || g.run_status !== 'open') return;
+  const ids = await enqueue(db, [{
+    runId, guestId, kind: 'clarify', to: g.email,
+    subject: `[${g.event_id}] Quick check on your RSVP`,
+    body:
+      `Hi ${g.name},\n\nThanks for getting back to us. We could not tell for sure from your reply. Please answer these in a line each:\n` +
+      `1. Are you coming, yes or no?\n2. If yes, how many people are you bringing besides yourself?\n3. Any dietary requirements?` + sig,
+  }]);
+  if (ids.length) await drainOutbox(db, deps, now, { ids });
+}
+
+export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: Deps = defaultDeps, opts: RunOpts = {}) {
   await ensureSchema(db);
   const body = String(input.body ?? '').slice(0, 4000);
   const run = await findRun(db, input);
@@ -136,64 +294,129 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
     guest = rows.find((g) => g.status === 'pending' || g.status === 'unclear') ?? rows[0];
   }
   if (!guest) return { ok: false, code: 404, error: 'No guest in this event matches that guest_id or email.' };
+  const gid = guest.guest_id as string;
 
-  const logIn = (status: string) =>
-    db.query(
-      `INSERT INTO emails (run_id, guest_id, direction, kind, to_addr, subject, body, status) VALUES ($1,$2,'in','reply',$3,$4,$5,$6)`,
-      [run.id, guest!.guest_id, guest!.email, `[${run.event_id}] Reply from ${guest!.guest_id}`, body, status],
+  const log = async (status: string) => {
+    const rows = await db.query(
+      `INSERT INTO emails (run_id, guest_id, direction, kind, to_addr, subject, body, status, received_at) VALUES ($1,$2,'in','reply',$3,$4,$5,$6,$7::timestamptz) RETURNING id`,
+      [run.id, gid, guest!.email, `[${run.event_id}] Reply from ${gid}`, body, status, iso(now)],
     );
+    return Number(rows[0].id);
+  };
 
-  const closesAt = d(run.closes_at)!;
-  if (run.status !== 'open' || now.getTime() >= closesAt.getTime()) {
-    await logIn('ignored_window_closed');
-    return { ok: true, accepted: false, reason: 'The RSVP window has closed. This reply was recorded but not counted.', guest_id: guest.guest_id };
+  if (run.status !== 'open' || now.getTime() >= d(run.closes_at)!.getTime()) {
+    await log('ignored_window_closed');
+    return { ok: true, accepted: false, reason: 'The RSVP window has closed. This reply was recorded but not counted.', guest_id: gid };
   }
   if (guest.status === 'optout') {
-    await logIn('ignored_opted_out');
-    return { ok: true, accepted: false, reason: 'This guest asked not to be contacted.', guest_id: guest.guest_id };
+    await log('ignored_opted_out');
+    return { ok: true, accepted: false, reason: 'This guest asked not to be contacted.', guest_id: gid };
   }
 
-  const cls = await deps.classify(body);
-  // Feedback loop: if the language model was expected but we fell back to rules, queue this reply for a second look.
-  await logIn(cls.source === 'rules' && cls.note ? 'needs_review' : 'received');
-  const gid = guest.guest_id as string;
-  const upd = (sql: string, p: unknown[]) => db.query(`UPDATE guests SET ${sql} WHERE run_id=$1 AND guest_id=$2`, [run.id, gid, ...p]);
-
-  if (cls.intent === 'opt_out') {
-    await upd(`status='optout', plus_ones=0, dietary='[]'`, []);
-  } else if (cls.intent === 'declined') {
-    await upd(`status='declined', plus_ones=0, dietary='[]'`, []);
-  } else if (cls.intent === 'coming') {
-    await upd(`status='coming', plus_ones=$3, dietary=$4, replied_at=COALESCE(replied_at, $5::timestamptz)`, [cls.plus_ones, JSON.stringify(cls.dietary), now.toISOString()]);
-  } else if (guest.status === 'pending' || guest.status === 'unclear') {
-    // Unclear: one clarifying email, then count as not attending.
-    const claimed = await db.query(
-      `UPDATE guests SET status='unclear', clarifications_sent = clarifications_sent + 1 WHERE run_id=$1 AND guest_id=$2 AND clarifications_sent < $3 RETURNING guest_id`,
-      [run.id, gid, MAX_CLARIFICATIONS],
-    );
-    if (claimed.length) {
-      await deps.mailer.send(db, {
-        runId: run.id,
-        guestId: gid,
-        kind: 'clarify',
-        to: guest.email,
-        subject: `[${run.event_id}] Quick check on your RSVP`,
-        body:
-          `Hi ${guest.name},\n\nThanks for getting back to us. We could not tell for sure from your reply. Please answer these in a line each:\n` +
-          `1. Are you coming, yes or no?\n2. If yes, how many people are you bringing besides yourself?\n3. Any dietary requirements?` + sig,
-      });
-    } else {
-      await upd(`status='unclear_final'`, []);
+  // Reserve the reply BEFORE the slow model call. Its row id fixes its place in arrival order, so a slow older reply can
+  // never overtake a newer one, and a crash leaves a visible pending row that the second-look loop recovers.
+  const emailId = await log('pending_read');
+  const cls = await deps.classify(body, { budgetMs: Math.max(0, Math.min(REPLY_BUDGET_MS, left(opts.deadline))) });
+  // Feedback loop: the language model was expected but the rules answered instead. Queue a second look, with a polite delay.
+  const needsReview = cls.source === 'rules' && !!cls.note;
+  const nextReview = needsReview ? new Date(now.getTime() + Math.max(15, cls.retry_after_s ?? 30) * 1000) : null;
+  const filled = await db.query(
+    `UPDATE emails SET status=$2, intent=$3, plus_ones=$4, dietary=$5, source=$6, model=$7, note=$8, next_review_at=$9::timestamptz, rev=nextval('email_rev_seq')
+     WHERE id=$1 AND status='pending_read' RETURNING id`,
+    [emailId, needsReview ? 'needs_review' : 'received', cls.intent, cls.plus_ones, JSON.stringify(cls.dietary), cls.source, cls.model ?? null, cls.note ?? null, nextReview ? iso(nextReview) : null],
+  );
+  if (!filled.length) {
+    // Another worker finished this reply while we waited (the close-time recovery counted it with the rules).
+    const row = (await db.query(`SELECT status, intent, plus_ones, dietary, source FROM emails WHERE id=$1`, [emailId]))[0];
+    if (row && ['received', 'needs_review', 'reviewed', 'review_expired'].includes(row.status)) {
+      let dietary: string[] = []; try { dietary = JSON.parse(row.dietary || '[]'); } catch { /* keep empty */ }
+      return { ok: true, accepted: true, guest_id: gid, interpreted_as: row.intent, plus_ones: Number(row.plus_ones) || 0, dietary, source: row.source, llm_note: 'The reader was slow, so the fallback rules read this reply. It arrived in time and counts.' };
     }
+    return { ok: true, accepted: false, reason: 'The RSVP window closed at the same moment this reply arrived, so it was recorded but not counted.', guest_id: gid };
   }
-  return { ok: true, accepted: true, guest_id: gid, interpreted_as: cls.intent, plus_ones: cls.plus_ones, source: cls.source, ...(cls.note ? { llm_note: cls.note } : {}) };
+  await recordTrace(db, run.id, emailId, cls.source === 'gemini' ? 'classify-reply' : 'classify-reply-fallback', cls.trace);
+
+  const res = await recomputeGuest(db, run.id, gid);
+  if (res.runClosed) {
+    await db.query(`UPDATE emails SET status='ignored_window_closed' WHERE id=$1`, [emailId]);
+    return { ok: true, accepted: false, reason: 'The RSVP window closed at the same moment this reply arrived, so it was recorded but not counted.', guest_id: gid };
+  }
+  await ensureClarification(db, deps, run.id, gid, now);
+  return {
+    ok: true,
+    accepted: true,
+    guest_id: gid,
+    interpreted_as: cls.intent,
+    plus_ones: cls.plus_ones,
+    dietary: cls.dietary,
+    source: cls.source,
+    ...(cls.model ? { model: cls.model } : {}),
+    ...(cls.note ? { llm_note: cls.note } : {}),
+    ...(cls.retry_after_s ? { retry_after_s: cls.retry_after_s } : {}),
+    ...(needsReview ? { review: 'pending' } : {}),
+  };
 }
 
-/* ---------- time-driven work ---------- */
+/* ================= second look at fallback-read replies, and recovery of unfinished reads ================= */
 
-export async function closeRun(db: Db, run: Row, now: Date, deps: Deps = defaultDeps) {
-  const claimed = await db.query(`UPDATE runs SET status='closed', closed_at=$2::timestamptz WHERE id=$1 AND status='open' RETURNING id`, [run.id, now.toISOString()]);
-  if (!claimed.length) return false; // another request already closed it
+export interface ReviewOpts extends RunOpts { runId?: string; limit?: number; /** ignore backoff (used by the final pass at close) */ force?: boolean }
+
+/**
+ * Handles two kinds of work: replies the model could not read (needs_review) and replies reserved but never finished
+ * (pending_read, e.g. the request died). The new reading is stored on the reply and the guest is recomputed from history,
+ * so it can never override a newer reply, un-opt-out a guest, or touch a closed run. Stops when the shared deadline is
+ * too close to start another model call; the rest stays queued for the next tick.
+ */
+export async function reviewFlaggedReplies(db: Db, now: Date, deps: Deps = defaultDeps, opts: ReviewOpts = {}) {
+  const rows = await db.query(
+    `SELECT e.id, e.run_id, e.guest_id, e.body, e.review_attempts, e.status FROM emails e JOIN runs r ON r.id = e.run_id
+     WHERE e.direction='in' AND r.status='open' AND ($2::text IS NULL OR e.run_id=$2) AND e.intent IS DISTINCT FROM 'opt_out'
+       AND ( (e.status='needs_review' AND ($3::boolean OR e.next_review_at IS NULL OR e.next_review_at <= $1::timestamptz))
+          OR (e.status='pending_read' AND e.received_at <= $1::timestamptz - make_interval(secs => $5)) )
+     ORDER BY e.id LIMIT $4`,
+    [iso(now), opts.runId ?? null, !!opts.force, opts.limit ?? 10, PENDING_READ_STALE_S],
+  );
+  let changed = 0;
+  for (const m of rows) {
+    const budget = Math.min(REVIEW_BUDGET_MS, left(opts.deadline));
+    if (budget < MIN_CALL_MS) break; // not enough time for a model call: leave the rest queued for the next tick
+    const attempt = Number(m.review_attempts) + 1;
+    const backoffS = Math.min(300, 30 * 2 ** attempt);
+    const claimed = await db.query(
+      `UPDATE emails SET review_attempts=$3, next_review_at=$2::timestamptz WHERE id=$1 AND status=$5 AND review_attempts=$4 RETURNING id`,
+      [m.id, iso(new Date(now.getTime() + backoffS * 1000)), attempt, m.review_attempts, m.status],
+    );
+    if (!claimed.length) continue;
+    const cls = await deps.classify(m.body, { budgetMs: budget });
+    await recordTrace(db, m.run_id, Number(m.id), cls.source === 'gemini' ? 'review-reply' : 'review-reply-fallback', cls.trace);
+    const wasPending = m.status === 'pending_read';
+    if (cls.source !== 'gemini' && !wasPending) {
+      const wait = Math.max(backoffS, cls.retry_after_s ?? 0);
+      await db.query(
+        `UPDATE emails SET note=$2, next_review_at=$3::timestamptz, status = CASE WHEN $4 >= ${MAX_REVIEWS} THEN 'review_failed' ELSE status END WHERE id=$1 AND status='needs_review'`,
+        [m.id, cls.note ?? 'language model unavailable', iso(new Date(now.getTime() + wait * 1000)), attempt],
+      );
+      continue;
+    }
+    // A recovered reply that only fallback rules could read still counts (as it would have live), flagged for another look.
+    const flag = cls.source === 'rules' && !!cls.note;
+    const nextStatus = wasPending ? (flag ? 'needs_review' : 'received') : 'reviewed';
+    const upd = await db.query(
+      `UPDATE emails SET intent=$2, plus_ones=$3, dietary=$4, source=$5, model=$6, note=$7, status=$8, next_review_at=$9::timestamptz, rev=nextval('email_rev_seq')
+       WHERE id=$1 AND status=$10 AND intent IS DISTINCT FROM 'opt_out' RETURNING id`,
+      [m.id, cls.intent, cls.plus_ones, JSON.stringify(cls.dietary), cls.source, cls.model ?? null, flag ? cls.note ?? null : null, nextStatus, flag ? iso(new Date(now.getTime() + Math.max(backoffS, cls.retry_after_s ?? 0) * 1000)) : null, m.status],
+    );
+    if (!upd.length) continue;
+    const res = await recomputeGuest(db, m.run_id, m.guest_id);
+    if (res.written) { changed++; await ensureClarification(db, deps, m.run_id, m.guest_id, now); }
+  }
+  return changed;
+}
+
+/* ================= closing a run ================= */
+
+/** Idempotent: safe to run again after a crash. Computes seats, then queues waitlist, escalation and final emails in ONE statement. */
+export async function finalizeRun(db: Db, run: Row, now: Date, deps: Deps = defaultDeps, opts: RunOpts = {}) {
   const rows = await db.query(`SELECT * FROM guests WHERE run_id=$1 ORDER BY position`, [run.id]);
   const inputs: AllocInput[] = rows.map((g) => ({
     guest_id: g.guest_id,
@@ -204,24 +427,25 @@ export async function closeRun(db: Db, run: Row, now: Date, deps: Deps = default
     replied_at: d(g.replied_at),
   }));
   const result = allocate(inputs, run.capacity);
-  for (const r of result) {
-    await db.query(`UPDATE guests SET final_status=$3, final_seats=$4 WHERE run_id=$1 AND guest_id=$2`, [run.id, r.guest_id, r.status, r.seats]);
-  }
+  await db.query(
+    `UPDATE guests g SET final_status=v.s, final_seats=v.n
+     FROM (SELECT unnest($2::text[]) AS gid, unnest($3::text[]) AS s, unnest($4::int[]) AS n) v WHERE g.run_id=$1 AND g.guest_id=v.gid`,
+    [run.id, result.map((r) => r.guest_id), result.map((r) => r.status), result.map((r) => r.seats)],
+  );
   const byId = new Map(rows.map((g) => [g.guest_id as string, g]));
-
-  // Waitlisted guests are told clearly.
+  const msgs: Outgoing[] = [];
   for (const r of result.filter((x) => x.status === 'WAITLISTED')) {
     const g = byId.get(r.guest_id)!;
-    await deps.mailer.send(db, {
+    msgs.push({
       runId: run.id, guestId: g.guest_id, kind: 'waitlist', to: g.email,
       subject: `[${run.event_id}] You are on the waitlist`,
-      body: `Hi ${g.name},\n\nThank you for your reply. The venue for ${run.event_name} is full, so we could not give you a seat. You are on the WAITLIST. We will only be able to seat you if a place opens up, and we will write to you if that happens.` + sig,
+      body: `Hi ${g.name},\n\nThank you for your reply. The venue for ${run.event_name} is full, so we could not give you a seat. You are number ${r.waitlist_rank} on the waitlist (VIP guests first, then in the order replies arrived). We seat each party together or not at all, so a smaller party may have taken the seats that were left. We will only be able to seat you if a place opens up, and we will write to you if that happens.` + sig,
     });
   }
   // VIPs who never replied: tell the host straight away (it is the host's call).
   for (const g of rows) {
     if (g.vip && g.status === 'pending') {
-      await deps.mailer.send(db, {
+      msgs.push({
         runId: run.id, guestId: g.guest_id, kind: 'escalation', to: run.host_email,
         subject: `[${run.event_id}] ESCALATION [${g.guest_id}]`,
         body: `VIP guest ${g.guest_id} (${g.name}, ${g.email}) has not replied by the time the RSVP window closed. They are NOT counted in the headcount. Whether to include them is your call.` + sig,
@@ -233,15 +457,65 @@ export async function closeRun(db: Db, run: Row, now: Date, deps: Deps = default
     try { dietary.set(g.guest_id, JSON.parse(g.dietary || '[]')); } catch { dietary.set(g.guest_id, []); }
   }
   const report = buildFinalReport(run.event_id, result, dietary);
-  await deps.mailer.send(db, { runId: run.id, kind: 'final', to: run.host_email, subject: report.subject, body: report.body });
+  msgs.push({ runId: run.id, kind: 'final', to: run.host_email, subject: report.subject, body: report.body });
+  await enqueue(db, msgs);
+  // Replies still waiting for a second look can no longer change anything: say so instead of leaving them pending.
+  await db.query(`UPDATE emails SET status='review_expired' WHERE run_id=$1 AND direction='in' AND status='needs_review'`, [run.id]);
+  // A reply still being read at close is not counted (the window had closed); it is shown as ignored, never left pending.
+  await db.query(`UPDATE emails SET status='ignored_window_closed' WHERE run_id=$1 AND direction='in' AND status='pending_read'`, [run.id]);
+  await drainOutbox(db, deps, now, { runId: run.id, deadline: opts.deadline ?? Date.now() + 30_000 });
+}
+
+export async function closeRun(db: Db, run: Row, now: Date, deps: Deps = defaultDeps, opts: RunOpts = {}) {
+  // Product rule: a reply that ARRIVED in time counts. Closing refuses while one is still being read (fresh pending_read row).
+  const claimed = await db.query(
+    `UPDATE runs SET status='closed', closed_at=$2::timestamptz WHERE id=$1 AND status='open'
+       AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.run_id=runs.id AND e.direction='in' AND e.status='pending_read' AND e.received_at > $2::timestamptz - make_interval(secs => $3))
+     RETURNING id`,
+    [run.id, iso(now), PENDING_READ_STALE_S],
+  );
+  if (!claimed.length) return false; // another request already closed it, or an on-time reply is still being read
+  await finalizeRun(db, run, now, deps, opts);
   return true;
 }
 
-export async function tickRun(db: Db, run: Row, now: Date, deps: Deps = defaultDeps) {
+/* ================= time-driven work ================= */
+
+async function readsInFlight(db: Db, runId: string, now: Date): Promise<boolean> {
+  const r = await db.query(
+    `SELECT 1 FROM emails WHERE run_id=$1 AND direction='in' AND status='pending_read' AND received_at > $2::timestamptz - make_interval(secs => $3) LIMIT 1`,
+    [runId, iso(now), PENDING_READ_STALE_S],
+  );
+  return r.length > 0;
+}
+
+/** At close: every reply that arrived in time but was never read gets the deterministic rules reading, so it counts. */
+async function resolveUnreadWithRules(db: Db, runId: string, now: Date) {
+  const rows = await db.query(`SELECT id, guest_id, body FROM emails WHERE run_id=$1 AND direction='in' AND status='pending_read' ORDER BY id`, [runId]);
+  for (const m of rows) {
+    const c = classifyRules(String(m.body ?? ''));
+    const upd = await db.query(
+      `UPDATE emails SET status='received', intent=$2, plus_ones=$3, dietary=$4, source='rules', note=$5, rev=nextval('email_rev_seq')
+       WHERE id=$1 AND status='pending_read' RETURNING id`,
+      [m.id, c.intent, c.plus_ones, JSON.stringify(c.dietary), 'read by fallback rules: the reader did not answer before the window closed; the reply arrived in time so it counts'],
+    );
+    if (upd.length) await recomputeGuest(db, runId, m.guest_id);
+  }
+  void now;
+}
+
+export async function tickRun(db: Db, run: Row, now: Date, deps: Deps = defaultDeps, opts: RunOpts = {}) {
   if (run.status !== 'open') return;
   const closesAt = d(run.closes_at)!;
   if (now.getTime() >= closesAt.getTime()) {
-    await closeRun(db, run, now, deps);
+    // Closing needs time to finish. If this request has none left, the run simply closes on the next tick.
+    if (left(opts.deadline) < CLOSE_RESERVE_MS) return;
+    // A reply that arrived before the deadline and is still being read decides its guest's seat: wait for it (at most PENDING_READ_STALE_S).
+    if (await readsInFlight(db, run.id, now)) return;
+    // One last bounded second look, so a recovered model (not a stale guess) decides the seats.
+    await reviewFlaggedReplies(db, now, deps, { runId: run.id, force: true, limit: 20, deadline: opts.deadline === undefined ? Date.now() + 20_000 : opts.deadline - CLOSE_RESERVE_MS });
+    await resolveUnreadWithRules(db, run.id, now); // anything still unread (no time or no model) is counted by the rules, never dropped
+    await closeRun(db, run, now, deps, opts);
     return;
   }
   const gap = minutes(Number(run.reminder_gap_minutes));
@@ -251,83 +525,118 @@ export async function tickRun(db: Db, run: Row, now: Date, deps: Deps = defaultD
     if (!first) continue;
     const due = first.getTime() + (g.reminders_sent + 1) * gap;
     if (now.getTime() < due || due >= closesAt.getTime()) continue;
-    const claimed = await db.query(
-      `UPDATE guests SET reminders_sent = reminders_sent + 1 WHERE run_id=$1 AND guest_id=$2 AND status='pending' AND reminders_sent=$3 RETURNING guest_id`,
-      [run.id, g.guest_id, g.reminders_sent],
+    // Counting the reminder and queuing its email are ONE statement: a crash can neither lose nor double it.
+    await db.query(
+      `WITH c AS (UPDATE guests SET reminders_sent = reminders_sent + 1 WHERE run_id=$1 AND guest_id=$2 AND status='pending' AND reminders_sent=$3 RETURNING guest_id, name, email)
+       INSERT INTO emails (run_id, guest_id, direction, kind, to_addr, subject, body, status, attempts)
+       SELECT $1, guest_id, 'out', 'reminder', email, $4, 'Hi ' || name || ',' || chr(10) || chr(10) || $5, 'queued', 0 FROM c`,
+      [
+        run.id, g.guest_id, g.reminders_sent,
+        `[${run.event_id}] Reminder: please RSVP for ${run.event_name}`,
+        `This is a reminder. We have not heard from you yet about ${run.event_name}. Please reply in your own words: are you coming, are you bringing anyone, and any dietary requirements?` + sig,
+      ],
     );
-    if (!claimed.length) continue;
-    await deps.mailer.send(db, {
-      runId: run.id, guestId: g.guest_id, kind: 'reminder', to: g.email,
-      subject: `[${run.event_id}] Reminder: please RSVP for ${run.event_name}`,
-      body: `Hi ${g.name},\n\nThis is a reminder. We have not heard from you yet about ${run.event_name}. Please reply in your own words: are you coming, are you bringing anyone, and any dietary requirements?` + sig,
-    });
+  }
+  await drainOutbox(db, deps, now, { runId: run.id, deadline: opts.deadline ?? Date.now() + 20_000 });
+}
+
+export interface SettleOpts extends RunOpts { limit?: number }
+
+/**
+ * Close expired runs for pages that list runs, so they never show an expired run as open. It does NO model work:
+ * a run that still has replies awaiting a read is left for the next tick, which can afford the final re-read.
+ */
+export async function settleExpiredRuns(db: Db, now: Date, deps: Deps = defaultDeps, opts: SettleOpts = {}) {
+  await ensureSchema(db);
+  const deadline = opts.deadline ?? Date.now() + HOME_BUDGET_MS;
+  const runs = await db.query(
+    `SELECT * FROM runs r WHERE r.status='open' AND r.closes_at <= $1::timestamptz
+       AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.run_id=r.id AND e.direction='in' AND e.status IN ('needs_review','pending_read'))
+     ORDER BY r.closes_at LIMIT $2`,
+    [iso(now), opts.limit ?? 5],
+  );
+  let n = 0;
+  for (const run of runs) {
+    if (left(deadline) < CLOSE_RESERVE_MS) break;
+    try { await tickRun(db, run, now, deps, { deadline }); n++; } catch (e) { console.error('settle failed for', run.id, e); }
+  }
+  return n;
+}
+
+async function finishUnfinalized(db: Db, now: Date, deps: Deps, opts: RunOpts & { runId?: string } = {}) {
+  const runs = await db.query(
+    `SELECT * FROM runs r WHERE r.status='closed' AND ($1::text IS NULL OR r.id=$1) AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.run_id=r.id AND e.kind='final') LIMIT 20`,
+    [opts.runId ?? null],
+  );
+  for (const run of runs) {
+    if (left(opts.deadline) <= 0) break;
+    await finalizeRun(db, run, now, deps, opts);
   }
 }
 
-export async function tickAll(db: Db, now: Date, deps: Deps = defaultDeps) {
+export async function tickAll(db: Db, now: Date, deps: Deps = defaultDeps, opts: { budgetMs?: number } = {}) {
   await ensureSchema(db);
-  try { await retryFailedEmails(db); await reviewFlaggedReplies(db, now, deps); } catch (err) { console.error('feedback loops failed', err); }
+  const deadline = Date.now() + (opts.budgetMs ?? TICK_BUDGET_MS);
+  try {
+    await finishUnfinalized(db, now, deps, { deadline });
+    await drainOutbox(db, deps, now, { deadline });
+  } catch (err) { console.error('outbox loop failed', err); }
   const runs = await db.query(`SELECT * FROM runs WHERE status='open' ORDER BY created_at LIMIT 200`);
   for (const run of runs) {
-    try { await tickRun(db, run, now, deps); } catch (e) { console.error('tick failed for', run.id, e); }
+    if (left(deadline) <= 0) break;
+    try { await tickRun(db, run, now, deps, { deadline }); } catch (e) { console.error('tick failed for', run.id, e); }
   }
+  try { await reviewFlaggedReplies(db, now, deps, { deadline }); } catch (err) { console.error('review loop failed', err); }
   return runs.length;
 }
 
+/* ================= read models ================= */
 
-/* ---------- feedback loops ---------- */
-
-/** Loop 1: outbound emails that failed to send are retried (max 3 attempts). */
-export async function retryFailedEmails(db: Db, limit = 20) {
-  const rows = await db.query(`SELECT id, to_addr, subject, body, attempts FROM emails WHERE direction='out' AND status='failed' AND attempts < 3 ORDER BY id LIMIT $1`, [limit]);
-  let fixed = 0;
-  for (const r of rows) {
-    const claimed = await db.query(`UPDATE emails SET attempts = attempts + 1 WHERE id=$1 AND status='failed' AND attempts=$2 RETURNING id`, [r.id, r.attempts]);
-    if (!claimed.length) continue;
-    const res = await deliver({ to: r.to_addr, subject: r.subject, body: r.body });
-    await db.query(`UPDATE emails SET status=$2, error=$3 WHERE id=$1`, [r.id, res.status === 'failed' ? 'failed' : res.status, res.error]);
-    if (res.status !== 'failed') fixed++;
-  }
-  return fixed;
-}
-
-/** Loop 2: replies the model could not read (fallback to rules) are re-read later; a clear answer then replaces the guess. */
-export async function reviewFlaggedReplies(db: Db, now: Date, deps: Deps = defaultDeps, limit = 10) {
-  const rows = await db.query(
-    `SELECT e.id, e.run_id, e.guest_id, e.body, e.attempts FROM emails e JOIN runs r ON r.id = e.run_id
-     WHERE e.direction='in' AND e.status='needs_review' AND r.status='open' ORDER BY e.id LIMIT $1`, [limit]);
-  let changed = 0;
-  for (const m of rows) {
-    const claimed = await db.query(`UPDATE emails SET attempts = attempts + 1 WHERE id=$1 AND status='needs_review' AND attempts=$2 RETURNING id`, [m.id, m.attempts]);
-    if (!claimed.length) continue;
-    const cls = await deps.classify(m.body);
-    if (cls.source !== 'gemini') {
-      if (m.attempts + 1 >= 4) await db.query(`UPDATE emails SET status='review_failed' WHERE id=$1`, [m.id]);
-      continue;
-    }
-    // Only act if no newer reply from the same guest exists.
-    const newer = await db.query(`SELECT 1 FROM emails WHERE run_id=$1 AND guest_id=$2 AND direction='in' AND id > $3 LIMIT 1`, [m.run_id, m.guest_id, m.id]);
-    if (!newer.length) {
-      const q = (sql: string, p: unknown[]) => db.query(`UPDATE guests SET ${sql} WHERE run_id=$1 AND guest_id=$2 AND status IN ('pending','unclear','unclear_final','declined','coming')`, [m.run_id, m.guest_id, ...p]);
-      if (cls.intent === 'coming') await q(`status='coming', plus_ones=$3, dietary=$4, replied_at=COALESCE(replied_at, $5::timestamptz)`, [cls.plus_ones, JSON.stringify(cls.dietary), now.toISOString()]);
-      else if (cls.intent === 'declined') await q(`status='declined', plus_ones=0, dietary='[]'`, []);
-      else if (cls.intent === 'opt_out') await q(`status='optout', plus_ones=0, dietary='[]'`, []);
-      if (cls.intent !== 'unclear') changed++;
-    }
-    await db.query(`UPDATE emails SET status='reviewed' WHERE id=$1`, [m.id]);
-  }
-  return changed;
-}
-
-/* ---------- read models ---------- */
-
-export async function getRunView(db: Db, runId: string, now: Date, deps: Deps = defaultDeps) {
+export async function getRunView(db: Db, runId: string, now: Date, deps: Deps = defaultDeps, opts: { budgetMs?: number } = {}) {
   await ensureSchema(db);
   let run = (await db.query(`SELECT * FROM runs WHERE id=$1`, [runId]))[0];
   if (!run) return null;
-  await tickRun(db, run, now, deps);
+  const deadline = Date.now() + (opts.budgetMs ?? VIEW_BUDGET_MS); // one budget for everything this page view does
+  if (run.status === 'open') {
+    await tickRun(db, run, now, deps, { deadline });
+    await reviewFlaggedReplies(db, now, deps, { runId, limit: 3, deadline });
+  } else {
+    await finishUnfinalized(db, now, deps, { runId, deadline });
+    await drainOutbox(db, deps, now, { runId, deadline });
+  }
   run = (await db.query(`SELECT * FROM runs WHERE id=$1`, [runId]))[0];
   const guests = await db.query(`SELECT * FROM guests WHERE run_id=$1 ORDER BY position`, [runId]);
-  const emails = await db.query(`SELECT id, guest_id, direction, kind, to_addr, subject, body, status, error, created_at FROM emails WHERE run_id=$1 ORDER BY id`, [runId]);
-  return { run, guests, emails };
+  const emails = await db.query(
+    `SELECT id, guest_id, direction, kind, to_addr, subject, body, status, error, attempts, intent, source, model, note, next_review_at, created_at FROM emails WHERE run_id=$1 ORDER BY id`,
+    [runId],
+  );
+  const out = emails.filter((e) => e.direction === 'out');
+  const ins = emails.filter((e) => e.direction === 'in');
+  const final = out.find((e) => e.kind === 'final');
+  const projected = allocate(
+    guests.map((g) => ({ guest_id: g.guest_id, position: g.position, vip: !!g.vip, status: (g.status === 'unclear' ? 'unclear_final' : g.status) as GuestStatus, plus_ones: g.plus_ones, replied_at: d(g.replied_at) })),
+    run.capacity,
+  );
+  const attention = {
+    failed_emails: out.filter((e) => e.status === 'failed' && Number(e.attempts) < MAX_ATTEMPTS).length,
+    gave_up_emails: out.filter((e) => e.status === 'failed' && Number(e.attempts) >= MAX_ATTEMPTS).length,
+    queued_emails: out.filter((e) => e.status === 'queued' || e.status === 'sending').length,
+    replies_being_read: ins.filter((e) => e.status === 'pending_read').length,
+    replies_awaiting_second_look: ins.filter((e) => e.status === 'needs_review').length,
+    replies_kept_from_before_v2: ins.filter((e) => e.status === 'review_expired' && /before v2/i.test(String(e.note ?? ''))).length,
+    replies_second_look_failed: ins.filter((e) => e.status === 'review_failed' || (e.status === 'review_expired' && !/before v2/i.test(String(e.note ?? '')))).length,
+    vip_without_reply: guests.filter((g) => g.vip && g.status === 'pending').map((g) => g.guest_id as string),
+    final_report: final ? (final.status === 'failed' ? 'failed' : final.status === 'queued' || final.status === 'sending' ? 'queued' : final.status === 'cancelled' ? 'cancelled' : 'delivered') : run.status === 'closed' ? 'pending' : 'not_due',
+  };
+  return {
+    run,
+    guests,
+    emails,
+    attention,
+    email_mode: emailMode(),
+    projected: {
+      total_headcount: projected.reduce((n, r) => n + (r.status === 'ATTENDING' ? r.seats : 0), 0),
+      waitlisted: projected.filter((r) => r.status === 'WAITLISTED').map((r) => r.guest_id),
+    },
+  };
 }

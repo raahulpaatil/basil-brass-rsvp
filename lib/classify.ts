@@ -1,4 +1,4 @@
-import { trace } from './trace';
+import { exportSpan, replyPreview, sanitize, type TraceOutcome } from './trace';
 
 export type Intent = 'coming' | 'declined' | 'unclear' | 'opt_out';
 export interface Classification {
@@ -6,7 +6,17 @@ export interface Classification {
   plus_ones: number;
   dietary: string[];
   source: 'gemini' | 'rules';
+  /** Set only when the language model was expected but could not be used (sanitized reason). */
   note?: string;
+  model?: string;
+  latency_ms?: number;
+  /** Seconds until the model is likely to accept requests again (quota / rate limit). */
+  retry_after_s?: number;
+  trace?: TraceOutcome;
+}
+export interface ClassifyOpts {
+  /** Total time allowed for all model calls for one reply. */
+  budgetMs?: number;
 }
 
 const WORDS: Record<string, number> = { one: 1, a: 1, an: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
@@ -76,61 +86,91 @@ Fields:
 - dietary: array of short dietary requirements for the people attending (for example "vegetarian", "gluten-free", "nut allergy"). Empty array if none stated.
 Be strict: "maybe", "let me check", "will try" are "unclear".`;
 
-export async function classifyReply(text: string): Promise<Classification> {
-  const clean = String(text ?? '').slice(0, 4000);
-  const rules = classifyRules(clean);
-  // Safety rule: never keep emailing someone who asked to be left alone, whatever the model says.
-  if (rules.intent === 'opt_out') return rules;
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || !clean.trim()) return rules;
-  const models = [process.env.GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-flash-latest'].filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
-  let model = models[0];
-  try {
-    let res: Response | null = null;
-    for (const m of models) {
-      model = m;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        res = await callGemini(key, m, clean, attempt === 0);
-        if (res.ok || (res.status !== 503 && res.status !== 429 && res.status !== 400)) break;
-      }
-      if (res && res.ok) break;
-    }
-    if (!res) throw new Error('no response');
-    return await finish(res);
-  } catch (e) {
-    void trace('classify-reply-fallback', { chars: clean.length }, { intent: rules.intent }, { error: String(e).slice(0, 120) });
-    return { ...rules, note: String(e).slice(0, 120) };
-  }
+/* ---------------- Gemini call machinery ---------------- */
 
-  async function finish(res: Response): Promise<Classification> {
-    if (!res.ok) throw new Error(`gemini ${res.status}`);
-    const data: any = await res.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-    const j = JSON.parse(raw);
-    if (!['coming', 'declined', 'unclear', 'opt_out'].includes(j.intent)) throw new Error('bad intent');
-    const out: Classification = {
-      intent: j.intent,
-      plus_ones: Math.max(0, Math.min(20, Math.floor(Number(j.plus_ones) || 0))),
-      dietary: Array.isArray(j.dietary) ? j.dietary.map((d: unknown) => String(d).slice(0, 60)).slice(0, 10) : [],
-      source: 'gemini',
-    };
-    if (out.intent !== 'coming') { out.plus_ones = 0; out.dietary = []; }
-    void trace('classify-reply', { chars: clean.length }, { intent: out.intent, plus_ones: out.plus_ones, dietary: out.dietary }, { model });
-    return out;
+const DEFAULT_BUDGET_MS = 14_000;
+const PER_CALL_MS = 9_000;
+export const MIN_CALL_MS = 1_500;
+const MAX_CONCURRENT = 2;
+
+// Thinking control differs by model generation: try the newer form first, remember what worked.
+const THINKING_VARIANTS: Record<string, unknown>[] = [{ thinkingConfig: { thinkingLevel: 'minimal' } }, { thinkingConfig: { thinkingBudget: 0 } }, {}];
+
+// Per-instance memory (best effort on serverless): rate-limited or missing models are not hammered.
+const cooldownUntil = new Map<string, number>();
+const variantFor = new Map<string, number>();
+let inFlight = 0;
+const waiters: (() => void)[] = [];
+
+export function __resetClassifierState() {
+  cooldownUntil.clear(); variantFor.clear(); inFlight = 0; waiters.length = 0;
+}
+
+const QUEUE_TIMEOUT = Symbol('queue-timeout');
+
+/** Waiting for a slot counts against the same deadline as the call itself. A slot is handed straight to the next waiter. */
+async function withSlot<T>(deadline: number, fn: (remainingMs: number) => Promise<T>): Promise<T | typeof QUEUE_TIMEOUT> {
+  if (inFlight >= MAX_CONCURRENT) {
+    const waitMs = deadline - MIN_CALL_MS - Date.now();
+    if (waitMs <= 0) return QUEUE_TIMEOUT;
+    const got = await new Promise<boolean>((resolve) => {
+      const wake = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => { const i = waiters.indexOf(wake); if (i >= 0) waiters.splice(i, 1); resolve(false); }, waitMs);
+      waiters.push(wake);
+    });
+    if (!got) return QUEUE_TIMEOUT; // gave up waiting; no slot was taken
+  } else {
+    inFlight++;
+  }
+  try {
+    const remaining = deadline - Date.now();
+    if (remaining < MIN_CALL_MS) return QUEUE_TIMEOUT;
+    return await fn(remaining);
+  } finally {
+    const next = waiters.shift();
+    if (next) next(); else inFlight--;
   }
 }
 
-async function callGemini(key: string, model: string, clean: string, thinkingOff = true): Promise<Response> {
-  {
-    return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+interface CallResult {
+  ok: boolean;
+  status: number;
+  data?: any;
+  message?: string;
+  retryAfterS?: number;
+  quota?: string;
+  networkError?: string;
+}
+
+function parseApiError(text: string): Pick<CallResult, 'message' | 'retryAfterS' | 'quota'> {
+  let message = text;
+  let retryAfterS: number | undefined;
+  let quota: string | undefined;
+  try {
+    const e = JSON.parse(text)?.error;
+    if (e) {
+      message = `${e.status ?? ''} ${e.message ?? ''}`;
+      for (const d of e.details ?? []) {
+        if (typeof d?.retryDelay === 'string') { const n = parseFloat(d.retryDelay); if (Number.isFinite(n)) retryAfterS = Math.ceil(n); }
+        for (const v of d?.violations ?? []) if (!quota && (v.quotaId || v.quotaMetric)) quota = String(v.quotaId || v.quotaMetric).split('/').pop();
+      }
+    }
+  } catch { /* not JSON */ }
+  return { message: sanitize(message, 160), retryAfterS, quota: quota ? sanitize(quota, 80) : undefined };
+}
+
+async function callGemini(key: string, model: string, text: string, variant: Record<string, unknown>, timeoutMs: number): Promise<CallResult> {
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM }] },
-        contents: [{ role: 'user', parts: [{ text: `Guest reply:\n"""\n${clean}\n"""` }] }],
+        contents: [{ role: 'user', parts: [{ text: `Guest reply:\n"""\n${text}\n"""` }] }],
         generationConfig: {
           temperature: 0,
-          ...(thinkingOff ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          maxOutputTokens: 1024,
+          ...variant,
           responseMimeType: 'application/json',
           responseSchema: {
             type: 'OBJECT',
@@ -143,7 +183,119 @@ async function callGemini(key: string, model: string, clean: string, thinkingOff
           },
         },
       }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
+    const raw = await res.text();
+    if (!res.ok) {
+      const retryHeader = Number(res.headers.get('retry-after'));
+      const info = parseApiError(raw);
+      return { ok: false, status: res.status, ...info, retryAfterS: info.retryAfterS ?? (Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader : undefined) };
+    }
+    try { return { ok: true, status: res.status, data: JSON.parse(raw) }; } catch { return { ok: false, status: res.status, message: 'response was not JSON' }; }
+  } catch (e) {
+    return { ok: false, status: 0, networkError: sanitize((e as Error)?.name === 'TimeoutError' ? 'timed out' : e, 80) };
   }
+}
+
+/** Pull the answer out of a Gemini response. Ignores thought parts and other non-answer parts; tolerates code fences. */
+export function parseGeminiResponse(data: any): { intent: Intent; plus_ones: number; dietary: string[] } {
+  const block = data?.promptFeedback?.blockReason;
+  if (block) throw new Error(`blocked: ${block}`);
+  const cand = data?.candidates?.[0];
+  if (!cand) throw new Error('no candidates');
+  const parts: any[] = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
+  const text = parts.filter((p) => p && p.thought !== true && typeof p.text === 'string').map((p) => p.text).join('').trim();
+  if (!text) throw new Error(`empty answer (finishReason ${cand.finishReason ?? 'unknown'})`);
+  const unfenced = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  let j: any;
+  try { j = JSON.parse(unfenced); } catch {
+    const m = unfenced.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error(`answer was not JSON (finishReason ${cand.finishReason ?? 'unknown'})`);
+    try { j = JSON.parse(m[0]); } catch { throw new Error('answer was not valid JSON'); }
+  }
+  if (!j || !['coming', 'declined', 'unclear', 'opt_out'].includes(j.intent)) throw new Error('unexpected intent value');
+  const coming = j.intent === 'coming';
+  const seen = new Set<string>();
+  const dietary = coming && Array.isArray(j.dietary)
+    ? j.dietary.map((d: unknown) => String(d).trim().toLowerCase().slice(0, 60)).filter((d: string) => d && !seen.has(d) && seen.add(d)).slice(0, 10)
+    : [];
+  return { intent: j.intent, plus_ones: coming ? Math.max(0, Math.min(20, Math.floor(Number(j.plus_ones) || 0))) : 0, dietary };
+}
+
+export async function classifyReply(text: string, opts: ClassifyOpts = {}): Promise<Classification> {
+  const clean = String(text ?? '').slice(0, 4000);
+  const rules = classifyRules(clean);
+  // Safety rule: never keep emailing someone who asked to be left alone, whatever the model says.
+  if (rules.intent === 'opt_out') return rules;
+  const key = process.env.GEMINI_API_KEY;
+  if (!key || !clean.trim()) return rules;
+
+  const started = Date.now();
+  const deadline = started + (opts.budgetMs ?? DEFAULT_BUDGET_MS);
+  const models = [process.env.GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-flash-latest'].map((m) => m?.trim()).filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
+  const notes: string[] = [];
+  let retryAfter: number | undefined;
+  let result: Classification | null = null;
+
+  outer: for (const model of models) {
+    const cool = cooldownUntil.get(model) ?? 0;
+    if (cool > Date.now()) {
+      const wait = Math.ceil((cool - Date.now()) / 1000);
+      notes.push(`${model}: backing off ${wait}s`);
+      retryAfter = Math.min(retryAfter ?? Infinity, wait);
+      continue;
+    }
+    for (let v = variantFor.get(model) ?? 0; v < THINKING_VARIANTS.length; v++) {
+      const remaining = deadline - Date.now();
+      if (remaining < MIN_CALL_MS) { notes.push(`${model}: out of time budget`); break outer; }
+      const t0 = Date.now();
+      const r = await withSlot(deadline, (left) => callGemini(key, model, clean, THINKING_VARIANTS[v], Math.min(PER_CALL_MS, left)));
+      if (r === QUEUE_TIMEOUT) { notes.push(`${model}: waited too long in the queue (time budget)`); break outer; }
+      if (r.ok) {
+        try {
+          const parsed = parseGeminiResponse(r.data);
+          variantFor.set(model, v);
+          result = { ...parsed, source: 'gemini', model, latency_ms: Date.now() - t0 };
+          break outer;
+        } catch (e) {
+          notes.push(`${model}: ${sanitize(e, 80)}`);
+          break; // a different model may answer correctly
+        }
+      }
+      if (r.status === 429) {
+        const wait = Math.max(5, Math.min(120, r.retryAfterS ?? 30));
+        cooldownUntil.set(model, Date.now() + wait * 1000); // no retry burst against a rate-limited model
+        retryAfter = Math.min(retryAfter ?? Infinity, wait);
+        notes.push(`${model}: 429 rate limited${r.quota ? ` (${r.quota})` : ''}, retry in ~${wait}s`);
+        break;
+      }
+      if (r.status === 400 && /think|budget|level/i.test(r.message ?? '') && v < THINKING_VARIANTS.length - 1) continue; // try the next thinking setting
+      if (r.status === 404) { cooldownUntil.set(model, Date.now() + 10 * 60_000); notes.push(`${model}: 404 model not available`); break; }
+      if (r.status === 401 || r.status === 403) { notes.push(`${model}: ${r.status} key rejected`); break outer; }
+      if (r.status === 0 || r.status >= 500) {
+        notes.push(`${model}: ${r.networkError ?? r.status}`);
+        cooldownUntil.set(model, Date.now() + 5000);
+        break;
+      }
+      notes.push(`${model}: ${r.status} ${r.message ?? ''}`.trim());
+      break;
+    }
+  }
+
+  const finished = Date.now();
+  const out: Classification = result ?? { ...rules, note: notes.join('; ').slice(0, 240) || 'language model unavailable', ...(retryAfter ? { retry_after_s: retryAfter } : {}) };
+  out.latency_ms = out.latency_ms ?? finished - started;
+  // Bounded, awaited export: finishes before the serverless request ends. The outcome is returned for the caller to store.
+  out.trace = await exportSpan({
+    name: result ? 'classify-reply' : 'classify-reply-fallback',
+    model: result?.model,
+    input: replyPreview(clean),
+    output: { intent: out.intent, plus_ones: out.plus_ones, dietary: out.dietary, source: out.source },
+    startMs: started,
+    endMs: finished,
+    ok: !!result,
+    statusMessage: result ? undefined : out.note,
+    metadata: { source: out.source },
+  });
+  return out;
 }

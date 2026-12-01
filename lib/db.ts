@@ -67,13 +67,61 @@ const SCHEMA = [
     created_at timestamptz NOT NULL DEFAULT now()
   )`,
   `ALTER TABLE emails ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 1`,
+  // v2: outbox + reply history. Every inbound reply keeps its reading so guest state can be recomputed from history.
+  `CREATE SEQUENCE IF NOT EXISTS email_rev_seq`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS claimed_at timestamptz`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS intent text`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS plus_ones integer NOT NULL DEFAULT 0`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS dietary text NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS source text`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS model text`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS note text`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS received_at timestamptz`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT nextval('email_rev_seq')`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS review_attempts integer NOT NULL DEFAULT 0`,
+  `ALTER TABLE emails ADD COLUMN IF NOT EXISTS next_review_at timestamptz`,
+  `ALTER TABLE guests ADD COLUMN IF NOT EXISTS applied_rev bigint NOT NULL DEFAULT 0`,
+  // Upgrade support: the guest state that existed before reply history was kept per reply (see MIGRATIONS below).
+  `ALTER TABLE guests ADD COLUMN IF NOT EXISTS baseline_status text`,
+  `ALTER TABLE guests ADD COLUMN IF NOT EXISTS baseline_plus_ones integer`,
+  `ALTER TABLE guests ADD COLUMN IF NOT EXISTS baseline_dietary text`,
+  `ALTER TABLE guests ADD COLUMN IF NOT EXISTS baseline_replied_at timestamptz`,
+  `ALTER TABLE guests ADD COLUMN IF NOT EXISTS optout_at timestamptz`,
+  `CREATE TABLE IF NOT EXISTS traces (
+    id bigserial PRIMARY KEY,
+    run_id text,
+    email_id bigint,
+    name text NOT NULL,
+    status text NOT NULL,
+    http_status integer,
+    error text,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`,
   `CREATE INDEX IF NOT EXISTS emails_run_idx ON emails (run_id, id)`,
   `CREATE INDEX IF NOT EXISTS runs_event_idx ON runs (event_id, created_at)`,
 ];
+
+// Explicit, idempotent data migration for a database written by the v1 app. It copies STATE that v1 already decided;
+// it never infers anything from the text of old emails.
+//  1. Guests never touched by v2 (applied_rev = 0) keep their current status, plus-ones, dietary and reply time as the
+//     BASELINE that v2 replies build on. A new "maybe" therefore cannot erase an accepted "yes".
+//  2. Opt-outs decided by v1 become permanent (optout_at).
+//  3. v1 replies still waiting for a second look are retired and shown as such: their reading was already applied by v1
+//     and cannot be undone safely, so they are not re-read.
+const MIGRATIONS = [
+  `UPDATE guests SET baseline_status=status, baseline_plus_ones=plus_ones, baseline_dietary=dietary, baseline_replied_at=replied_at WHERE baseline_status IS NULL AND applied_rev = 0`,
+  `UPDATE guests SET optout_at = COALESCE(optout_at, now()) WHERE status='optout' AND optout_at IS NULL`,
+  `UPDATE emails SET status='review_expired', note='recorded before v2: reading kept, not re-read' WHERE direction='in' AND status='needs_review' AND intent IS NULL AND received_at IS NULL`,
+];
+
+// Exactly-once guard for emails that must never be duplicated. Created separately so a pre-existing duplicate can never take the app down.
+const ONCE_INDEX = `CREATE UNIQUE INDEX IF NOT EXISTS emails_once_idx ON emails (run_id, (coalesce(guest_id, '')), kind) WHERE direction = 'out' AND kind IN ('clarify','waitlist','escalation','final')`;
 
 const ready = new WeakSet<Db>();
 export async function ensureSchema(db: Db) {
   if (ready.has(db)) return;
   for (const stmt of SCHEMA) await db.query(stmt);
+  for (const stmt of MIGRATIONS) await db.query(stmt);
+  try { await db.query(ONCE_INDEX); } catch (e) { console.error('once-index not created', String(e).slice(0, 120)); }
   ready.add(db);
 }

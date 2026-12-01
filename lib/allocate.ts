@@ -13,6 +13,8 @@ export interface AllocOutput {
   guest_id: string;
   status: FinalStatus;
   seats: number;
+  /** Waitlisted guests only: 1 = first in line (VIP first, then reply order). */
+  waitlist_rank?: number;
 }
 
 /**
@@ -20,6 +22,8 @@ export interface AllocOutput {
  * - plus-ones take seats; capacity covers guests and plus-ones together
  * - VIPs first, then everyone else in the order they replied
  * - anyone who does not fit is waitlisted (a party is seated whole or not at all)
+ * - the pass continues after a waitlisted party: a later, smaller party may take seats the bigger one could not use.
+ *   The run is closed when this runs, so nobody ahead could use those seats anyway; leaving them empty helps no one.
  * - no reply = NO_REPLY; declined, opted out, or still unclear after one clarification = DECLINED (not attending)
  */
 export function allocate(guests: AllocInput[], capacity: number): AllocOutput[] {
@@ -38,13 +42,14 @@ export function allocate(guests: AllocInput[], capacity: number): AllocOutput[] 
     return a.position - b.position;
   });
   let left = capacity;
+  let rank = 0;
   for (const g of coming) {
     const party = 1 + Math.max(0, Math.floor(g.plus_ones || 0));
     if (party <= left) {
       left -= party;
       out.set(g.guest_id, { guest_id: g.guest_id, status: 'ATTENDING', seats: party });
     } else {
-      out.set(g.guest_id, { guest_id: g.guest_id, status: 'WAITLISTED', seats: 0 });
+      out.set(g.guest_id, { guest_id: g.guest_id, status: 'WAITLISTED', seats: 0, waitlist_rank: ++rank });
     }
   }
   return guests.map((g) => out.get(g.guest_id)!);
