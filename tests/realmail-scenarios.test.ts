@@ -153,7 +153,7 @@ describe('rehearsal: invalid Excel variants (no guest ever emailed; the host get
   it('a guest with no email rejects the whole file (nobody is emailed)', async () => {
     const { res, runs } = await upload({ Event: EVENT, Guests: [...GUESTS, ['G003', 'Chitra', '', 'No']] });
     expect(res.httpStatus).toBe(400);
-    expect(res.body.errors.join(' ')).toMatch(/row 4 \(G003\): no email address/);
+    expect((res.body.errors as string[]).join(' ')).toMatch(/row 4 \(G003\): no email address/);
     expect(guestMail()).toHaveLength(0); expect(runs).toBe(0);
     expect(sent[0].body).toMatch(/No emails were sent to any guest/);
     console.log('VARIANT guest without email ->', JSON.stringify(res.body.errors));
@@ -162,7 +162,7 @@ describe('rehearsal: invalid Excel variants (no guest ever emailed; the host get
     const ev2 = [EVENT[0], ['REH-09', 'Dress Rehearsal', 6, '', 4, 40]];
     const { res, runs } = await upload({ Event: ev2, Guests: GUESTS });
     expect(res.httpStatus).toBe(400);
-    expect(res.body.errors.join(' ')).toMatch(/no host_email, so there is nobody to report to/);
+    expect((res.body.errors as string[]).join(' ')).toMatch(/no host_email, so there is nobody to report to/);
     expect(res.body.host_notified).toBe(false);
     expect(sent).toHaveLength(0); expect(runs).toBe(0);
     console.log('VARIANT no host email ->', JSON.stringify(res.body.errors));
