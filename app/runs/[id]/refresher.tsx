@@ -15,9 +15,9 @@ export default function Refresher({ active }: { active: boolean }) {
     try { await fetch('/api/tick', { method: 'POST' }); } finally { setBusy(false); router.refresh(); }
   }
   return (
-    <p className="small">
-      {active ? 'This page refreshes every 8 seconds and does any due work (reminders, retries, closing). ' : 'This event is closed. '}
-      <button type="button" onClick={checkNow} disabled={busy}>{busy ? 'Working…' : 'Process due work now'}</button>
-    </p>
+    <div className="live-bar">
+      <span className="small">{active ? 'Live: this page updates itself every few seconds, and reminders go out on schedule.' : 'This event is closed. The numbers below are final.'}</span>
+      {active && <button type="button" className="ghost small-btn" onClick={checkNow} disabled={busy}>{busy ? 'Checking…' : 'Check for updates now'}</button>}
+    </div>
   );
 }

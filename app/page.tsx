@@ -1,11 +1,21 @@
 import { getDb, ensureSchema } from '@/lib/db';
 import { settleExpiredRuns } from '@/lib/engine';
-import { runDisplayStatus } from '@/lib/labels';
+import { isTestEvent, runDisplayStatus } from '@/lib/labels';
 import UploadForm from './upload-form';
 
 export const dynamic = 'force-dynamic';
 
-export default async function Home() {
+const when = (x: unknown) => new Date(String(x)).toLocaleString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ' UTC';
+
+const HOW = [
+  ['Upload', 'Drop in your guest list as a spreadsheet. We check it before anything goes out.'],
+  ['Invite', 'Every guest gets an invitation, then up to two reminders if they stay quiet.'],
+  ['Replies', 'Natural replies like “we’re in, plus my wife, she’s vegan” are read and counted.'],
+  ['Report', 'When the window closes the host gets one clear headcount with dietary needs.'],
+];
+
+export default async function Home({ searchParams }: { searchParams: Promise<{ tests?: string }> }) {
+  const sp = await searchParams;
   const now = new Date();
   let runs: any[] = [];
   let dbError = false;
@@ -14,29 +24,54 @@ export default async function Home() {
     await ensureSchema(db);
     // Runs whose window has passed are closed here, so the list never shows an expired run as open.
     await settleExpiredRuns(db, new Date());
-    runs = await db.query(`SELECT id, event_id, event_name, status, closes_at, created_at FROM runs ORDER BY created_at DESC LIMIT 12`);
+    runs = await db.query(`SELECT id, event_id, event_name, status, closes_at, created_at FROM runs ORDER BY created_at DESC LIMIT 80`);
   } catch { dbError = true; }
+  if (sp.tests !== '1') runs = runs.filter((r) => !isTestEvent(r));
+  runs = runs.slice(0, 12);
   return (
     <>
-      <h1>Basil &amp; Brass Events</h1>
-      <p className="sub">Upload one event&apos;s guest list. The system emails the guests, reads their replies, and sends the host one reliable headcount.</p>
-      <div className="card">
-        <h2 style={{ marginTop: 0 }}>Start an event</h2>
-        <UploadForm />
-        <p className="small">Use the template: <a href="/BasilBrass_Input_Template.xlsx">BasilBrass_Input_Template.xlsx</a> (sheets <b>Guests</b> and <b>Event</b>). API: <code>POST /api/upload</code> with the file as multipart field <code>file</code>.</p>
-      </div>
-      <h2>Recent events</h2>
-      {dbError && <p className="err">The database is not reachable right now.</p>}
-      <div className="card">
-        {runs.length === 0 ? <p className="small">No events yet.</p> : (
-          <table><thead><tr><th>Event</th><th>Status</th><th>Window closes</th></tr></thead><tbody>
-            {runs.map((r) => (
-              <tr key={r.id}><td><a href={`/runs/${r.id}`}>[{r.event_id}] {r.event_name}</a></td><td><span className="pill">{runDisplayStatus(r, now).label}</span></td><td>{new Date(r.closes_at).toISOString().replace('T', ' ').slice(0, 19)} UTC</td></tr>
-            ))}
-          </tbody></table>
+      <section className="hero">
+        <p className="eyebrow rise">RSVP &amp; headcount for events</p>
+        <h1 className="display rise d1">Every reply, <em>counted.</em></h1>
+        <p className="lead rise d2">Upload one event&apos;s guest list. We invite the guests, read what they write back, and hand the host a single, reliable headcount.</p>
+        <div className="cta rise d3"><a className="btn" href="#start">Start an event</a><a className="btn ghost" href="#how">See how it works</a></div>
+      </section>
+
+      <section id="how" aria-labelledby="how-h">
+        <p className="eyebrow">How it works</p>
+        <h2 id="how-h">From a spreadsheet to a final count</h2>
+        <div className="steps4">
+          {HOW.map(([t, d], i) => <div className="how" key={t}><b>{i + 1}</b><h3>{t}</h3><p>{d}</p></div>)}
+        </div>
+      </section>
+
+      <section id="start" aria-labelledby="start-h">
+        <p className="eyebrow">Step 1</p>
+        <h2 id="start-h">Start an event</h2>
+        <div className="card" style={{ marginTop: 20 }}>
+          <UploadForm />
+        </div>
+      </section>
+
+      <section aria-labelledby="ev-h">
+        <p className="eyebrow">Your events</p>
+        <h2 id="ev-h">Recent events</h2>
+        {dbError && <p className="err">We can&apos;t reach the event store right now. Please try again in a moment.</p>}
+        {runs.length === 0 ? <div className="empty">No events yet. Try the sample event above to see the whole journey in a few minutes.</div> : (
+          <div className="events">
+            {runs.map((r) => {
+              const st = runDisplayStatus(r, now);
+              return (
+                <a className="ev" key={r.id} href={`/runs/${r.id}`}>
+                  <span className={'pill ' + (st.open ? 'open' : 'closed')}>{st.label}</span>
+                  <h3>{r.event_name}</h3>
+                  <p className="small">{st.open ? 'Replies close' : 'Closed'} {when(r.closes_at)}</p>
+                </a>
+              );
+            })}
+          </div>
         )}
-      </div>
-      <p className="small"><a href="/api/version">version and status</a></p>
+      </section>
     </>
   );
 }

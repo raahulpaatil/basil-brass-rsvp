@@ -30,7 +30,7 @@ export function emailStatusLabel(e: MailLike, mode: 'log' | 'resend'): string {
     }
   }
   switch (e.status) {
-    case 'logged': return mode === 'log' ? 'Recorded, not delivered (demo mode)' : 'Recorded';
+    case 'logged': return mode === 'log' ? 'Simulated · not delivered' : 'Recorded';
     case 'sent': return 'Sent via Resend';
     case 'queued': return 'Queued';
     case 'sending': return 'Sending…';
@@ -47,8 +47,42 @@ export function runDisplayStatus(run: Record<string, any>, now: Date): { label: 
 }
 
 export function modeBanner(mode: 'log' | 'resend', rerouted: boolean): string {
-  if (mode === 'log') return 'Demo mode: no real email is sent. The email log on each event is a simulated mailbox, and guest replies are entered in this app, not received by email.';
+  if (mode === 'log') return 'Demo build · emails are simulated in-app. Nothing is sent to real inboxes.';
   return rerouted
-    ? 'Email mode: messages are sent through Resend, but every message is rerouted to one test inbox. Guest replies are still entered in this app.'
-    : 'Email mode: messages are sent through Resend. Guest replies are still entered in this app unless inbound email is connected.';
+    ? 'Emails go through a mail service but are all rerouted to one test inbox. Guest replies are entered in this app.'
+    : 'Emails go out through a mail service. Guest replies are entered in this app unless inbound email is connected.';
+}
+
+/** Hide the automated test harness events from the default list. Their data is kept; only the list view skips them. */
+export function isTestEvent(r: { event_id?: unknown; event_name?: unknown }): boolean {
+  return /^gld-/i.test(String(r.event_id ?? ''));
+}
+
+const KINDS: Record<string, string> = { invite: 'Invitation', reminder: 'Reminder', clarify: 'Clarification request', waitlist: 'Waitlist notice', escalation: 'VIP escalation', final: 'Final report', problem: 'Problem notice' };
+export const kindLabel = (k: string): string => KINDS[k] ?? 'Message';
+
+const INTENTS: Record<string, string> = { coming: 'Coming', declined: 'Declined', opt_out: 'Opted out', unclear: 'Unclear' };
+/** How a reply was understood, in plain words. No model names or quota details (those stay in the data and API). */
+export function replyReadLabel(e: { intent?: unknown; plus_ones?: unknown; source?: unknown; model?: unknown; note?: unknown }): string {
+  const what = INTENTS[String(e.intent)] ?? 'Unclear';
+  const plus = Number(e.plus_ones) > 0 ? ` +${Number(e.plus_ones)}` : '';
+  return `${what}${plus} · ${e.source === 'gemini' ? 'Read by AI' : 'Read by backup rules'}`;
+}
+
+export interface JourneyStep { key: 'upload' | 'invite' | 'replies' | 'headcount' | 'report'; title: string; state: 'done' | 'active' | 'pending'; detail: string }
+/** The five stages of an event, from the host's point of view. */
+export function journeySteps(i: { run: Record<string, any>; guests: Record<string, any>[]; emails: Record<string, any>[]; open: boolean; hasFinal: boolean }): JourneyStep[] {
+  const n = i.guests.length;
+  const invitesOut = Math.min(n, i.emails.filter((e) => e.direction === 'out' && e.kind === 'invite' && ['logged', 'sent'].includes(e.status)).length);
+  const invitesDone = n > 0 && invitesOut >= n;
+  const answered = i.guests.filter((g) => g.status !== 'pending').length;
+  const closed = i.run.status === 'closed';
+  const repliesDone = !i.open;
+  return [
+    { key: 'upload', title: 'Guest list uploaded', state: 'done', detail: `${n} guest${n === 1 ? '' : 's'}` },
+    { key: 'invite', title: 'Invitations out', state: invitesDone ? 'done' : 'active', detail: `${invitesOut} of ${n} delivered` },
+    { key: 'replies', title: 'Replies coming in', state: repliesDone ? 'done' : invitesDone ? 'active' : 'pending', detail: `${answered} of ${n} replied` },
+    { key: 'headcount', title: 'Headcount', state: closed ? 'done' : repliesDone ? 'active' : 'pending', detail: closed ? 'Final' : i.open ? 'Updates live' : 'Finalizing' },
+    { key: 'report', title: 'Report to host', state: i.hasFinal ? 'done' : closed ? 'active' : 'pending', detail: i.hasFinal ? 'Delivered' : closed ? 'On its way' : 'At close' },
+  ];
 }

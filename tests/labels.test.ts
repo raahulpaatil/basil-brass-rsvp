@@ -35,7 +35,7 @@ describe('run status is derived from time, so an expired run never shows as open
 
 describe('mode banner', () => {
   it('log mode says nothing is delivered; resend says real email, and mentions rerouting without printing addresses', () => {
-    expect(modeBanner('log', false)).toMatch(/demo mode.*no real email/i);
+    expect(modeBanner('log', false)).toMatch(/demo build.*simulated.*nothing is sent/i);
     expect(modeBanner('resend', true)).toMatch(/test inbox/i);
     expect(modeBanner('resend', true)).not.toMatch(/@/);
   });
