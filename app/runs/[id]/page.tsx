@@ -17,7 +17,8 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
   const v = await getRunView(getDb(), id, now).catch(() => null);
   if (!v) notFound();
   const { run, guests, emails, attention, projected } = v;
-  const mode = v.email_mode as 'log' | 'resend';
+  const mode = v.email_mode as 'log' | 'resend' | 'gmail';
+  const live = !!v.live;
   const st = runDisplayStatus(run, now);
   const finalMail = emails.find((e) => e.kind === 'final' && e.direction === 'out');
   const minsLeft = Math.max(0, Math.ceil((new Date(String(run.closes_at)).getTime() - now.getTime()) / 60000));
@@ -30,6 +31,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
   const problems: string[] = [];
   if (attention.failed_emails) problems.push(`${attention.failed_emails} message(s) hit a problem and will be retried automatically (up to 3 tries).`);
   if (attention.gave_up_emails) problems.push(`${attention.gave_up_emails} message(s) could not be delivered after 3 tries. See Messages below.`);
+  if (attention.inbox_problem) problems.push(`The host inbox could not be checked for guest replies (${attention.inbox_problem}). Replies already received are safe; new ones will be picked up once this clears.`);
   if (attention.queued_emails) problems.push(`${attention.queued_emails} message(s) are waiting to go out and will send on the next check.`);
   if (attention.replies_awaiting_second_look) problems.push(`${attention.replies_awaiting_second_look} reply(ies) were read with our backup rules because the AI reader was unavailable. They are re-read automatically, so the headcount may still change.`);
   if (attention.replies_second_look_failed) problems.push(`${attention.replies_second_look_failed} reply(ies) keep their backup reading because the AI reader never became available. Review them in Messages below.`);
@@ -45,6 +47,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
         <h1 className="display" style={{ fontSize: 'clamp(34px,6vw,60px)' }}>{run.event_name}</h1>
         <div className="meta">
           <span className={'pill ' + (st.open ? 'open' : 'closed')}>{st.label}</span>
+          {live ? <span className="pill live">Live email · real inbox</span> : <span className="pill demo-run">Demo run · emails simulated</span>}
           <span className="chip">{cap} seats</span>
           <span className="chip">{st.open ? `Replies close in about ${minsLeft} min` : `Closed ${ts(run.closed_at ?? run.closes_at)}`}</span>
           <span className="chip">Host: {run.host_email}</span>
@@ -75,7 +78,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
         </div>
         {finalMail && (
           <div className="card">
-            <p className="eyebrow">Report to the host{mode === 'log' ? ' · simulated email' : ''}</p>
+            <p className="eyebrow">Report to the host{live ? ' · sent from the host Gmail' : ' · simulated email'}</p>
             <h3>{finalMail.subject}</h3>
             <p className="small" style={{ margin: '4px 0 0' }}>To {finalMail.to_addr}</p>
             <pre>{finalMail.body}</pre>
@@ -100,7 +103,14 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
         </tbody></table></div>
       </section>
 
-      {st.open && (
+      {st.open && live && (
+        <section aria-labelledby="tr">
+          <h2 id="tr">Guests reply by email</h2>
+          <p className="small" style={{ margin: '8px 0 14px' }}>Invitations were sent from the host&apos;s Gmail. When a guest replies, it is read from that inbox automatically (about once a minute while this page is open), matched to the guest, and the headcount above updates. When replies close, every guest gets their outcome by email and the host gets the report.</p>
+        </section>
+      )}
+
+      {st.open && !live && (
         <section aria-labelledby="tr">
           <h2 id="tr">Try a guest reply</h2>
           <p className="small" style={{ margin: '8px 0 14px' }}>In a live event guests answer by email. In this demo, type a reply on a guest&apos;s behalf and watch the headcount move.</p>
@@ -110,7 +120,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
 
       <section aria-labelledby="ms">
         <details className="msgs card" open>
-          <summary><span><h2 id="ms" style={{ fontSize: 26 }}>Messages ({emails.length})</h2><span className="small">{mode === 'log' ? 'Everything sent and received for this event. Emails are simulated in this demo; nothing reaches a real inbox.' : 'Everything sent and received for this event.'}</span></span></summary>
+          <summary><span><h2 id="ms" style={{ fontSize: 26 }}>Messages ({emails.length})</h2><span className="small">{live ? 'Everything sent and received for this event. These emails are real: they went out from, and replies are read from, the host Gmail.' : 'Everything sent and received for this event. Emails are simulated in this demo; nothing reaches a real inbox.'}</span></span></summary>
           {emails.map((e) => (
             <div key={e.id} className={'mail' + (e.direction === 'in' ? ' in' : '')}>
               <div className="small"><span className="who">{e.direction === 'in' ? `Reply from ${nameOf.get(e.guest_id) ?? e.to_addr}` : `${kindLabel(e.kind)} to ${nameOf.get(e.guest_id) ?? e.to_addr}`}</span> · {ts(e.created_at)} · {emailStatusLabel(e, mode)}</div>

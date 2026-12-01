@@ -14,7 +14,7 @@ export function guestStatusLabel(status: string): string {
 
 type MailLike = Record<string, any>
 
-export function emailStatusLabel(e: MailLike, mode: 'log' | 'resend'): string {
+export function emailStatusLabel(e: MailLike, mode: 'log' | 'resend' | 'gmail'): string {
   const attempts = Number(e.attempts ?? 0);
   if (e.direction === 'in') {
     switch (e.status) {
@@ -30,8 +30,8 @@ export function emailStatusLabel(e: MailLike, mode: 'log' | 'resend'): string {
     }
   }
   switch (e.status) {
-    case 'logged': return mode === 'log' ? 'Simulated · not delivered' : 'Recorded';
-    case 'sent': return 'Sent via Resend';
+    case 'logged': return mode === 'resend' ? 'Recorded' : 'Simulated · not delivered';
+    case 'sent': return mode === 'gmail' ? 'Sent from Gmail · real inbox' : 'Sent via Resend';
     case 'queued': return 'Queued';
     case 'sending': return 'Sending…';
     case 'failed': return attempts >= 3 ? 'Failed: gave up after 3 attempts' : `Failed, retrying (attempt ${attempts} of 3)`;
@@ -46,7 +46,8 @@ export function runDisplayStatus(run: Record<string, any>, now: Date): { label: 
   return { label: 'Open', open: true };
 }
 
-export function modeBanner(mode: 'log' | 'resend', rerouted: boolean): string {
+export function modeBanner(mode: 'log' | 'resend' | 'gmail', rerouted: boolean): string {
+  if (mode === 'gmail') return 'Live email is on for approved hosts. Every other event stays simulated.';
   if (mode === 'log') return 'Demo build · emails are simulated in-app. Nothing is sent to real inboxes.';
   return rerouted
     ? 'Emails go through a mail service but are all rerouted to one test inbox. Guest replies are entered in this app.'
@@ -63,7 +64,7 @@ export function isTestEvent(r: { event_id?: unknown; event_name?: unknown; creat
   return Number.isFinite(t) && t < RELEASE_CUTOFF;
 }
 
-const KINDS: Record<string, string> = { invite: 'Invitation', reminder: 'Reminder', clarify: 'Clarification request', waitlist: 'Waitlist notice', escalation: 'VIP escalation', final: 'Final report', problem: 'Problem notice' };
+const KINDS: Record<string, string> = { invite: 'Invitation', reminder: 'Reminder', clarify: 'Clarification request', waitlist: 'Waitlist notice', confirmed: 'Confirmation', not_attending: 'Not-attending notice', escalation: 'VIP escalation', final: 'Final report', problem: 'Problem notice' };
 export const kindLabel = (k: string): string => KINDS[k] ?? 'Message';
 
 const INTENTS: Record<string, string> = { coming: 'Coming', declined: 'Declined', opt_out: 'Opted out', unclear: 'Unclear' };

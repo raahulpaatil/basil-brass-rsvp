@@ -97,6 +97,20 @@ const SCHEMA = [
     error text,
     created_at timestamptz NOT NULL DEFAULT now()
   )`,
+  // Real-email mode: every inbox message is claimed once (so a message is never processed twice), and the poll is rate limited.
+  `CREATE TABLE IF NOT EXISTS inbox_seen (
+    message_id text PRIMARY KEY,
+    status text NOT NULL,
+    detail text,
+    run_id text,
+    claimed_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS poll_state (
+    id text PRIMARY KEY,
+    last_at timestamptz NOT NULL,
+    last_error text,
+    last_ok_at timestamptz
+  )`,
   `CREATE INDEX IF NOT EXISTS emails_run_idx ON emails (run_id, id)`,
   `CREATE INDEX IF NOT EXISTS runs_event_idx ON runs (event_id, created_at)`,
 ];
@@ -117,11 +131,15 @@ const MIGRATIONS = [
 // Exactly-once guard for emails that must never be duplicated. Created separately so a pre-existing duplicate can never take the app down.
 const ONCE_INDEX = `CREATE UNIQUE INDEX IF NOT EXISTS emails_once_idx ON emails (run_id, (coalesce(guest_id, '')), kind) WHERE direction = 'out' AND kind IN ('clarify','waitlist','escalation','final')`;
 
+// Per-guest outcome emails of live events. A separate index (the one above already exists in deployed databases).
+const ONCE_INDEX2 = `CREATE UNIQUE INDEX IF NOT EXISTS emails_once_idx2 ON emails (run_id, (coalesce(guest_id, '')), kind) WHERE direction = 'out' AND kind IN ('confirmed','not_attending')`;
+
 const ready = new WeakSet<Db>();
 export async function ensureSchema(db: Db) {
   if (ready.has(db)) return;
   for (const stmt of SCHEMA) await db.query(stmt);
   for (const stmt of MIGRATIONS) await db.query(stmt);
   try { await db.query(ONCE_INDEX); } catch (e) { console.error('once-index not created', String(e).slice(0, 120)); }
+  try { await db.query(ONCE_INDEX2); } catch (e) { console.error('once-index2 not created', String(e).slice(0, 120)); }
   ready.add(db);
 }

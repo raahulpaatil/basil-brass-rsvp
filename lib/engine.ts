@@ -5,6 +5,8 @@ import { classifyReply, classifyRules, MIN_CALL_MS, type Classification, type Cl
 import { deliverEmail, emailMode, type Deliver, type Outgoing } from './email';
 import { foldReplies, type ReplyRec } from './fold';
 import { parseWorkbook, type EventInfo, type GuestInfo } from './validate';
+import { isLiveHost, isLiveRun } from './live';
+import { pollInbox } from './inbox';
 
 export interface Deps {
   deliver: Deliver;
@@ -87,7 +89,7 @@ export async function drainOutbox(db: Db, deps: Deps, now: Date, opts: DrainOpts
   );
   const ids = opts.ids?.length ? opts.ids.join(',') : null;
   const rows = await db.query(
-    `SELECT id, to_addr, subject, body, attempts, status FROM emails
+    `SELECT id, to_addr, subject, body, attempts, status, kind, (SELECT r.host_email FROM runs r WHERE r.id = emails.run_id) AS host_email FROM emails
      WHERE direction='out' AND attempts < $2 AND ($3::text IS NULL OR run_id=$3) AND ($4::text IS NULL OR id::text = ANY(string_to_array($4, ',')))
        AND ( status='queued'
           OR (status='failed' AND (claimed_at IS NULL OR claimed_at <= $1::timestamptz - make_interval(secs => attempts * $5)))
@@ -107,7 +109,7 @@ export async function drainOutbox(db: Db, deps: Deps, now: Date, opts: DrainOpts
       return; // cancelled as stale, or another request has it
     }
     let res: { status: string; error: string | null };
-    try { res = await deps.deliver({ id: Number(m.id), to: m.to_addr, subject: m.subject, body: m.body }); } catch (e) { res = { status: 'failed', error: String(e).slice(0, 200) }; }
+    try { res = await deps.deliver({ id: Number(m.id), to: m.to_addr, subject: m.subject, body: m.body, host: m.host_email ?? (m.kind === 'problem' ? m.to_addr : null), attempts: Number(m.attempts) + 1 }); } catch (e) { res = { status: 'failed', error: String(e).slice(0, 200) }; }
     await db.query(`UPDATE emails SET status=$2, error=$3 WHERE id=$1 AND status='sending'`, [m.id, res.status === 'failed' ? 'failed' : res.status, res.error]);
     if (res.status === 'failed') result.failed++; else result.sent++;
   };
@@ -180,7 +182,7 @@ export async function handleUpload(db: Db, buf: Buffer, filename: string, now: D
       await drainOutbox(db, deps, now, { ids });
       hostNotified = true;
     }
-    return { httpStatus: 400, body: { ok: false, errors: parsed.errors, host_notified: hostNotified, guests_emailed: 0, email_mode: mode } };
+    return { httpStatus: 400, body: { ok: false, errors: parsed.errors, host_notified: hostNotified, guests_emailed: 0, email_mode: mode, live: isLiveHost(parsed.hostEmail) } };
   }
   const runId = await startRun(db, parsed.event, parsed.guests, now, deps);
   return {
@@ -192,6 +194,7 @@ export async function handleUpload(db: Db, buf: Buffer, filename: string, now: D
       guests: parsed.guests.length,
       closes_at: iso(new Date(now.getTime() + minutes(parsed.event.rsvp_window_minutes))),
       email_mode: mode,
+      live: isLiveHost(parsed.event.host_email),
       status_url: `/api/runs/${runId}`,
       page_url: `/runs/${runId}`,
     },
@@ -442,6 +445,31 @@ export async function finalizeRun(db: Db, run: Row, now: Date, deps: Deps = defa
       body: `Hi ${g.name},\n\nThank you for your reply. The venue for ${run.event_name} is full, so we could not give you a seat. You are number ${r.waitlist_rank} on the waitlist (VIP guests first, then in the order replies arrived). We seat each party together or not at all, so a smaller party may have taken the seats that were left. We will only be able to seat you if a place opens up, and we will write to you if that happens.` + sig,
     });
   }
+  // Live events only: every guest who answered hears the outcome from the host's own mailbox. (Simulated events keep the original, smaller set.)
+  if (isLiveRun(run)) {
+    const outcome = new Map(result.map((r) => [r.guest_id, r]));
+    for (const g of rows) {
+      const r = outcome.get(g.guest_id as string);
+      if (!r || g.status === 'optout') continue;
+      if (r.status === 'ATTENDING') {
+        let diet: string[] = []; try { diet = JSON.parse(g.dietary || '[]'); } catch { /* none */ }
+        const guests = r.seats - 1;
+        msgs.push({
+          runId: run.id, guestId: g.guest_id, kind: 'confirmed', to: g.email,
+          subject: `[${run.event_id}] You are confirmed: ${run.event_name}`,
+          body: `Hi ${g.name},\n\nGood news: you are confirmed for ${run.event_name}. We have ${r.seats} seat${r.seats === 1 ? '' : 's'} for you` + (guests > 0 ? ` (you and ${guests} guest${guests === 1 ? '' : 's'}).` : '.') + (diet.length ? `\nDietary requirements noted: ${diet.join(', ')}.` : '') + `\n\nWe look forward to seeing you.` + sig,
+        });
+      } else if (r.status === 'DECLINED') {
+        msgs.push({
+          runId: run.id, guestId: g.guest_id, kind: 'not_attending', to: g.email,
+          subject: `[${run.event_id}] Your RSVP for ${run.event_name}`,
+          body: g.status === 'declined'
+            ? `Hi ${g.name},\n\nThank you for letting us know you can't make it to ${run.event_name}. We have noted that you are not attending and have not held a seat for you. We hope to see you next time.` + sig
+            : `Hi ${g.name},\n\nWe could not confirm from your replies whether you are coming to ${run.event_name}, so we have not been able to hold a seat for you. If you would still like to come, please contact the host directly.` + sig,
+        });
+      }
+    }
+  }
   // VIPs who never replied: tell the host straight away (it is the host's call).
   for (const g of rows) {
     if (g.vip && g.status === 'pending') {
@@ -581,6 +609,7 @@ export async function tickAll(db: Db, now: Date, deps: Deps = defaultDeps, opts:
     await finishUnfinalized(db, now, deps, { deadline });
     await drainOutbox(db, deps, now, { deadline });
   } catch (err) { console.error('outbox loop failed', err); }
+  try { await pollInbox(db, now, deps, { deadline }); } catch (err) { console.error('inbox poll failed', err); }
   const runs = await db.query(`SELECT * FROM runs WHERE status='open' ORDER BY created_at LIMIT 200`);
   for (const run of runs) {
     if (left(deadline) <= 0) break;
@@ -598,6 +627,7 @@ export async function getRunView(db: Db, runId: string, now: Date, deps: Deps = 
   if (!run) return null;
   const deadline = Date.now() + (opts.budgetMs ?? VIEW_BUDGET_MS); // one budget for everything this page view does
   if (run.status === 'open') {
+    if (isLiveRun(run)) { try { await pollInbox(db, now, deps, { deadline }); } catch (e) { console.error('inbox poll failed', e); } }
     await tickRun(db, run, now, deps, { deadline });
     await reviewFlaggedReplies(db, now, deps, { runId, limit: 3, deadline });
   } else {
@@ -626,6 +656,7 @@ export async function getRunView(db: Db, runId: string, now: Date, deps: Deps = 
     replies_kept_from_before_v2: ins.filter((e) => e.status === 'review_expired' && /before v2/i.test(String(e.note ?? ''))).length,
     replies_second_look_failed: ins.filter((e) => e.status === 'review_failed' || (e.status === 'review_expired' && !/before v2/i.test(String(e.note ?? '')))).length,
     vip_without_reply: guests.filter((g) => g.vip && g.status === 'pending').map((g) => g.guest_id as string),
+    inbox_problem: isLiveRun(run) ? ((await db.query(`SELECT last_error FROM poll_state WHERE id='gmail'`))[0]?.last_error ?? null) : null,
     final_report: final ? (final.status === 'failed' ? 'failed' : final.status === 'queued' || final.status === 'sending' ? 'queued' : final.status === 'cancelled' ? 'cancelled' : 'delivered') : run.status === 'closed' ? 'pending' : 'not_due',
   };
   return {
@@ -634,6 +665,7 @@ export async function getRunView(db: Db, runId: string, now: Date, deps: Deps = 
     emails,
     attention,
     email_mode: emailMode(),
+    live: isLiveRun(run),
     projected: {
       total_headcount: projected.reduce((n, r) => n + (r.status === 'ATTENDING' ? r.seats : 0), 0),
       waitlisted: projected.filter((r) => r.status === 'WAITLISTED').map((r) => r.guest_id),

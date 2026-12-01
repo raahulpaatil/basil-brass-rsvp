@@ -18,7 +18,7 @@ export default function UploadForm() {
       setErrors(j.errors ?? ['The upload did not go through.']);
       setNote(
         (j.host_notified
-          ? j.email_mode === 'log'
+          ? j.email_mode === 'log' || (j.email_mode === 'gmail' && !j.live)
             ? 'A problem notice to the host was recorded in this demo (nothing was actually emailed). '
             : 'The host was emailed about this. '
           : 'The host email in the file is not valid, so nobody was notified. ') + 'No invitations were sent to guests.',

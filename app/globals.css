@@ -149,3 +149,5 @@ details.msgs[open]>summary::after{content:"–"}
   td:empty{display:none}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.pill.live{background:#fff3d6;color:#6b4a00;border-color:#e6c46b}.pill.live::before{content:"";width:7px;height:7px;border-radius:50%;background:#c58a00}
+.pill.demo-run{background:var(--paper-2);color:var(--ink-2,#5b5a52)}

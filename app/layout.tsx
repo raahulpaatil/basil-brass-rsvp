@@ -19,7 +19,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <header className="top">
           <div className="wrap">
             <a className="brand" href="/"><span className="mark" aria-hidden="true">B</span>Basil &amp; Brass</a>
-            <span className={'demo' + (mode === 'resend' ? ' live' : '')} role="status"><i aria-hidden="true" />{modeBanner(mode, !!process.env.EMAIL_REROUTE_TO?.trim())}</span>
+            <span className={'demo' + (mode !== 'log' ? ' live' : '')} role="status"><i aria-hidden="true" />{modeBanner(mode, !!process.env.EMAIL_REROUTE_TO?.trim())}</span>
           </div>
         </header>
         <main className="wrap">{children}</main>
