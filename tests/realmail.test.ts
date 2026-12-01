@@ -286,7 +286,7 @@ describe('real-email journey (against a fake Gmail)', () => {
     expect(by['asha.guest@gmail.com']).toMatch(/confirmed/i);
     expect(by['asha.guest@gmail.com']).toMatch(/2 seats/);
     expect(by['bilal.guest@gmail.com']).toMatch(/waitlist/i);
-    expect(by['chitra.guest@gmail.com']).toMatch(/not attending|can.t make it|noted/i);
+    expect(by['chitra.guest@gmail.com']).toMatch(/can't make it/i);
     expect(by['dev.guest@gmail.com']).toBeUndefined();        // never replied: no guest email, host report only
     expect(by[HOST]).toMatch(/headcount|attending/i);
     expect(g.sent.every((s) => /^From: .*<rahulmp458@gmail.com>$/m.test(s.raw))).toBe(true);

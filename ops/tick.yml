@@ -1,0 +1,16 @@
+name: tick
+# Safety net: restarts the app's own tick chain if it ever stops, and drives reminders/closes in the meantime.
+# GitHub runs scheduled workflows at best every 5 minutes and may delay or skip runs under load.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Call /api/tick
+        run: |
+          curl -fsS -m 55 --retry 2 --retry-delay 5 -X POST -H 'x-tick-source: github-actions' https://basil-brass-rsvp-steel.vercel.app/api/tick

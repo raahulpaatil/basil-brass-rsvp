@@ -1,3 +1,4 @@
+import { after } from 'next/server';
 import { getDb } from '@/lib/db';
 import { handleUpload } from '@/lib/engine';
 
@@ -24,6 +25,8 @@ export async function POST(req: Request) {
       filename = req.headers.get('x-filename') || '';
     }
     const res = await handleUpload(getDb(), buf, filename, new Date());
+    // A new event starts the app's own clock straight away (the chain keeps going while work is due).
+    if (res.httpStatus === 200) { const origin = new URL(req.url).origin; after(async () => { await fetch(`${origin}/api/tick`, { method: 'POST', headers: { 'x-tick-source': 'upload' }, signal: AbortSignal.timeout(20_000) }).catch(() => {}); }); }
     return Response.json(res.body, { status: res.httpStatus });
   } catch (e) {
     console.error('upload failed', e);

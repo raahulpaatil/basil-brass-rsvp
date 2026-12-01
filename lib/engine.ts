@@ -6,6 +6,7 @@ import { deliverEmail, emailMode, type Deliver, type Outgoing } from './email';
 import { foldReplies, type ReplyRec } from './fold';
 import { parseWorkbook, type EventInfo, type GuestInfo } from './validate';
 import { isLiveHost, isLiveRun } from './live';
+import * as T from './templates';
 import { pollInbox } from './inbox';
 
 export interface Deps {
@@ -34,15 +35,8 @@ const left = (deadline?: number) => (deadline === undefined ? Infinity : deadlin
 
 const d = (x: unknown): Date | null => (x == null ? null : x instanceof Date ? x : new Date(String(x)));
 const minutes = (n: number) => n * 60_000;
-const sig = '\n\nWarm regards,\nThe Basil & Brass Events team';
-const first = (name: unknown) => String(name ?? '').trim().split(/\s+/)[0] || 'there';
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const iso = (x: Date) => x.toISOString();
 
-function fmtMin(m: number): string {
-  if (m >= 120 && m % 60 === 0) return `${m / 60} hours`;
-  return `${Math.round(m * 10) / 10} minutes`;
-}
 
 /* ================= outbox: queue, deliver with bounded retries, cancel what went stale ================= */
 
@@ -146,10 +140,7 @@ export async function startRun(db: Db, event: EventInfo, guests: GuestInfo[], no
     kind: 'invite',
     to: g.email,
     subject: `[${event.event_id}] Please RSVP: ${event.event_name}`,
-    body:
-      `Dear ${first(g.name)},\n\nWe would be delighted to have you join us at ${event.event_name}. To help us plan, could you please reply to this email in your own words and let us know:\n` +
-      `1. Whether you will be able to come\n2. Whether you will be bringing anyone, and if so how many guests\n3. Any dietary requirements we should keep in mind\n\n` +
-      `We would be very grateful for your reply within ${fmtMin(event.rsvp_window_minutes)}, as we will be finalising our numbers after that. Thank you so much, and we hope to see you there.` + sig,
+    body: T.inviteBody({ name: g.name, eventName: event.event_name, windowMinutes: event.rsvp_window_minutes }),
   })));
   await drainOutbox(db, deps, now, { ids, deadline: Date.now() + 30_000, limit: ids.length });
   return runId;
@@ -179,7 +170,7 @@ export async function handleUpload(db: Db, buf: Buffer, filename: string, now: D
         kind: 'problem',
         to: parsed.hostEmail,
         subject: `${tag}Problem with your guest list file`,
-        body: `Dear host,\n\nThank you for uploading your guest list. Unfortunately we could not start this event yet, because of the following problem(s) in the file:\n\n${parsed.errors.map((e) => '- ' + e).join('\n')}\n\nNo emails were sent to any guest. Once the file is corrected, please upload it again and we will send the invitations straight away.` + sig,
+        body: T.problemBody({ errors: parsed.errors }),
       }]);
       await drainOutbox(db, deps, now, { ids });
       hostNotified = true;
@@ -273,14 +264,12 @@ async function recomputeGuest(db: Db, runId: string, guestId: string): Promise<{
 
 /** A guest whose answer is unclear gets exactly one clarifying email. Unique per guest, so it can be retried but never duplicated or lost. */
 async function ensureClarification(db: Db, deps: Deps, runId: string, guestId: string, now: Date) {
-  const g = (await db.query(`SELECT g.status, g.name, g.email, r.event_id, r.event_name, r.status AS run_status FROM guests g JOIN runs r ON r.id=g.run_id WHERE g.run_id=$1 AND g.guest_id=$2`, [runId, guestId]))[0];
+  const g = (await db.query(`SELECT g.status, g.name, g.email, r.event_id, r.event_name, r.closes_at, r.status AS run_status FROM guests g JOIN runs r ON r.id=g.run_id WHERE g.run_id=$1 AND g.guest_id=$2`, [runId, guestId]))[0];
   if (!g || g.status !== 'unclear' || g.run_status !== 'open') return;
   const ids = await enqueue(db, [{
     runId, guestId, kind: 'clarify', to: g.email,
     subject: `[${g.event_id}] Quick check on your RSVP`,
-    body:
-      `Dear ${first(g.name)},\n\nThank you so much for getting back to us. We were not quite able to tell from your message whether you can join us at ${g.event_name}, so please forgive a second question. Could you let us know, in a line each:\n` +
-      `1. Will you be able to come, yes or no?\n2. If yes, how many guests will you be bringing besides yourself?\n3. Any dietary requirements?\n\nA simple reply to this email is all we need.` + sig,
+    body: T.clarifyBody({ name: g.name, eventName: g.event_name, minutesLeft: (new Date(String(g.closes_at)).getTime() - now.getTime()) / 60_000 }),
   }]);
   if (ids.length) await drainOutbox(db, deps, now, { ids });
 }
@@ -444,7 +433,7 @@ export async function finalizeRun(db: Db, run: Row, now: Date, deps: Deps = defa
     msgs.push({
       runId: run.id, guestId: g.guest_id, kind: 'waitlist', to: g.email,
       subject: `[${run.event_id}] You are on the waitlist`,
-      body: `Dear ${first(g.name)},\n\nThank you so much for your reply, and for your interest in ${run.event_name}. I am sorry to say that the venue is now full, so we are unable to offer a seat to you` + (Number(g.plus_ones) > 0 ? ` and your party of ${1 + Number(g.plus_ones)}` : '') + ` at the moment.\n\nYou are number ${r.waitlist_rank} on the waitlist (VIP guests are placed first, then guests in the order their replies reached us). We seat each party together or not at all, so a smaller party may have taken the last seats. If a place opens up, we will write to you straight away.\n\nWe are truly sorry not to be able to confirm you today, and we are grateful for your understanding.` + sig,
+      body: T.waitlistBody({ name: g.name, eventName: run.event_name, rank: r.waitlist_rank ?? 0, party: 1 + Math.max(0, Number(g.plus_ones) || 0) }),
     });
   }
   // Live events only: every guest who answered hears the outcome from the host's own mailbox. (Simulated events keep the original, smaller set.)
@@ -455,19 +444,16 @@ export async function finalizeRun(db: Db, run: Row, now: Date, deps: Deps = defa
       if (!r || g.status === 'optout') continue;
       if (r.status === 'ATTENDING') {
         let diet: string[] = []; try { diet = JSON.parse(g.dietary || '[]'); } catch { /* none */ }
-        const guests = r.seats - 1;
         msgs.push({
           runId: run.id, guestId: g.guest_id, kind: 'confirmed', to: g.email,
           subject: `[${run.event_id}] You are confirmed: ${run.event_name}`,
-          body: `Dear ${first(g.name)},\n\nWonderful news: you are confirmed for ${run.event_name}! We have reserved ${plural(r.seats, 'seat', 'seats')} for you` + (guests > 0 ? `, for you and ${plural(guests, 'guest', 'guests')}.` : '.') + (diet.length ? `\n\nWe have noted your dietary requirements (${diet.join(', ')}) and will make sure they are taken care of.` : '') + `\n\nWe look forward to welcoming you. If your plans change, please let us know as early as you can, so that we can offer your ${r.seats === 1 ? 'seat' : 'seats'} to someone on our waitlist.` + sig,
+          body: T.confirmedBody({ name: g.name, eventName: run.event_name, seats: r.seats, dietary: diet }),
         });
       } else if (r.status === 'DECLINED') {
         msgs.push({
           runId: run.id, guestId: g.guest_id, kind: 'not_attending', to: g.email,
           subject: `[${run.event_id}] Your RSVP for ${run.event_name}`,
-          body: g.status === 'declined'
-            ? `Dear ${first(g.name)},\n\nThank you for letting us know that you are unable to join us at ${run.event_name}. We are sorry you will not be able to make it. We have noted your reply, so no seat will be held for you, and we hope to welcome you at a future event.` + sig
-            : `Dear ${first(g.name)},\n\nThank you for your replies about ${run.event_name}, and for your patience. Unfortunately we were not able to confirm from them whether you would be joining us, so we have not been able to hold a seat for you. If you would still like to attend, please contact the host directly and they will do their best to help.` + sig,
+          body: T.notAttendingBody({ name: g.name, eventName: run.event_name, kind: g.status === 'declined' ? 'declined' : 'unclear', hostEmail: run.host_email }),
         });
       }
     }
@@ -478,7 +464,7 @@ export async function finalizeRun(db: Db, run: Row, now: Date, deps: Deps = defa
       msgs.push({
         runId: run.id, guestId: g.guest_id, kind: 'escalation', to: run.host_email,
         subject: `[${run.event_id}] ESCALATION [${g.guest_id}]`,
-        body: `Dear host,\n\nA quick heads-up about ${run.event_name}: VIP guest ${g.name} (${g.guest_id}, ${g.email}) had not replied by the time the RSVP window closed, so they are not counted in the headcount. We have not contacted them again. Whether to reach out to them, or to make room for them, is entirely your call.` + sig,
+        body: T.escalationBody({ eventName: run.event_name, guestName: g.name, guestId: g.guest_id, guestEmail: g.email }),
       });
     }
   }
@@ -491,11 +477,7 @@ export async function finalizeRun(db: Db, run: Row, now: Date, deps: Deps = defa
   if (isLiveRun(run)) {
     // Same structured lines as always, with a courteous summary around them.
     const count = (st: string) => result.filter((x) => x.status === st).length;
-    finalBody =
-      `Dear host,\n\nThe RSVP window for ${run.event_name} has now closed. Your final headcount is ${plural(report.total, 'guest', 'guests')} attending, out of ${plural(Number(run.capacity), 'seat', 'seats')}` +
-      ` (${count('WAITLISTED')} on the waitlist, ${count('DECLINED')} not attending, ${count('NO_REPLY')} with no reply). The details for each guest follow, as guest | status | seats.\n\n` +
-      report.body +
-      `\n\nEvery guest who replied has been sent their outcome by email. Thank you for trusting us with your event.` + sig;
+    finalBody = T.finalLiveBody({ eventName: run.event_name, total: report.total, capacity: Number(run.capacity), attending: count('ATTENDING'), waitlisted: count('WAITLISTED'), declined: count('DECLINED'), noReply: count('NO_REPLY'), guests: result.length, structured: report.body });
   }
   msgs.push({ runId: run.id, kind: 'final', to: run.host_email, subject: report.subject, body: finalBody });
   await enqueue(db, msgs);
@@ -569,11 +551,11 @@ export async function tickRun(db: Db, run: Row, now: Date, deps: Deps = defaultD
     await db.query(
       `WITH c AS (UPDATE guests SET reminders_sent = reminders_sent + 1 WHERE run_id=$1 AND guest_id=$2 AND status='pending' AND reminders_sent=$3 RETURNING guest_id, name, email)
        INSERT INTO emails (run_id, guest_id, direction, kind, to_addr, subject, body, status, attempts)
-       SELECT $1, guest_id, 'out', 'reminder', email, $4, 'Dear ' || split_part(name, ' ', 1) || ',' || chr(10) || chr(10) || $5, 'queued', 0 FROM c`,
+       SELECT $1, guest_id, 'out', 'reminder', email, $4, $5, 'queued', 0 FROM c`,
       [
         run.id, g.guest_id, g.reminders_sent,
         `[${run.event_id}] Reminder: please RSVP for ${run.event_name}`,
-        `A gentle reminder: we have not yet heard whether you will be able to join us at ${run.event_name}. We would be grateful for a short reply in your own words, telling us whether you are coming, whether anyone will be joining you, and any dietary requirements.\n\nIf you are no longer able to make it, a quick note to say so is just as helpful. Thank you so much.` + sig,
+        T.reminderBody({ name: g.name, eventName: run.event_name, n: g.reminders_sent + 1, minutesLeft: (closesAt.getTime() - now.getTime()) / 60_000 }),
       ],
     );
   }

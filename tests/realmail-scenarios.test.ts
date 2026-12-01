@@ -112,7 +112,7 @@ describe('rehearsal: unclear -> clarify -> not attending', () => {
     await tickRun(db, await runRow(db, id), at(41 * 60), deps);
     const m = mailTo(addr(1));
     expect(m).toHaveLength(1);
-    expect(m[0].body).toMatch(/not able to confirm.*not been able to hold a seat/s);
+    expect(m[0].body).toMatch(/weren't able to confirm.*haven't held a seat/s);
     expect((await guestRow(db, id, 'G001')).final_status).toBe('DECLINED');
   });
 });

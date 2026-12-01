@@ -111,6 +111,13 @@ const SCHEMA = [
     last_error text,
     last_ok_at timestamptz
   )`,
+  // Who is driving the clock? Every tick is logged with its source (pinger, chain, upload, page...), so it can be proven.
+  `CREATE TABLE IF NOT EXISTS tick_log (
+    id bigserial PRIMARY KEY,
+    at timestamptz NOT NULL,
+    source text NOT NULL,
+    open_runs integer NOT NULL DEFAULT 0
+  )`,
   `CREATE INDEX IF NOT EXISTS emails_run_idx ON emails (run_id, id)`,
   `CREATE INDEX IF NOT EXISTS runs_event_idx ON runs (event_id, created_at)`,
 ];
