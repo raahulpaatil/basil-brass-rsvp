@@ -5,7 +5,7 @@ import { classifyReply, classifyRules, MIN_CALL_MS, type Classification, type Cl
 import { deliverEmail, emailMode, type Deliver, type Outgoing } from './email';
 import { foldReplies, type ReplyRec } from './fold';
 import { parseWorkbook, type EventInfo, type GuestInfo } from './validate';
-import { isLiveHost, isLiveRun } from './live';
+import { isLiveHost, isLiveRun, liveMaxGuests, recipientBlocked, LIVE_MAX_RUNS_PER_HOST_DAY, LIVE_MAX_PROBLEM_MAILS_PER_HOST_DAY } from './live';
 import * as T from './templates';
 import { pollInbox } from './inbox';
 
@@ -18,7 +18,7 @@ export const defaultDeps: Deps = { deliver: deliverEmail, classify: classifyRepl
 const MAX_REMINDERS = 2;
 const MAX_ATTEMPTS = 3; // outbound delivery attempts per email
 const GMAIL_DAILY_CAP = 450; // a personal Gmail account allows about 500 recipients a day; guest mail waits for tomorrow rather than failing, host mail is always allowed
-const HOST_KINDS = ['final', 'escalation', 'problem'];
+const HOST_KINDS = ['final', 'escalation']; // a bad-file notice counts towards the cap: any uploader can trigger one, so it cannot be exempt
 const MAX_REVIEWS = 4; // second-look attempts per fallback-read reply
 const RETRY_STEP_S = 15; // a failed email waits attempts x 15 s before its next attempt
 const STUCK_S = 120; // an email "sending" for longer than this is assumed to belong to a crashed request
@@ -171,22 +171,41 @@ export async function handleUpload(db: Db, buf: Buffer, filename: string, now: D
     return { httpStatus: 429, body: { ok: false, errors: ['Too many uploads in the last 10 minutes. Please wait and try again.'] } };
   }
   const parsed = parseWorkbook(buf, filename);
-  if (!parsed.ok || !parsed.event || !parsed.guests) {
-    let hostNotified = false;
-    if (parsed.hostEmail) {
-      const tag = parsed.eventId ? `[${parsed.eventId}] ` : '';
-      const ids = await enqueue(db, [{
-        runId: null,
-        kind: 'problem',
-        to: parsed.hostEmail,
-        subject: `${tag}Problem with your guest list file`,
-        body: T.problemBody({ errors: parsed.errors }),
-      }]);
-      await drainOutbox(db, deps, now, { ids });
-      hostNotified = true;
+  const day = iso(new Date(now.getTime() - 24 * 3600_000));
+  let errors: string[] = parsed.ok ? [] : parsed.errors;
+  // Live events send from the connected mailbox, so what one upload can ask of it is limited (see lib/live.ts).
+  if (parsed.ok && parsed.event && parsed.guests && isLiveHost(parsed.event.host_email)) {
+    const host = String(parsed.event.host_email).trim().toLowerCase();
+    const realGuests = new Set(parsed.guests.map((g) => String(g.email).trim().toLowerCase()).filter((e) => !recipientBlocked(e))).size;
+    if (realGuests > liveMaxGuests()) {
+      errors = [`Live email events support up to ${liveMaxGuests()} real guest addresses; this file has ${realGuests}. Use fewer guests, or example.com addresses to run a simulation.`];
+    } else {
+      const today = await db.query(`SELECT count(*)::int AS n FROM runs WHERE lower(host_email)=$1 AND created_at > $2::timestamptz`, [host, day]);
+      if (Number(today[0]?.n ?? 0) >= LIVE_MAX_RUNS_PER_HOST_DAY) {
+        return { httpStatus: 429, body: { ok: false, errors: [`This host address has already started ${LIVE_MAX_RUNS_PER_HOST_DAY} live events in the last 24 hours. Please try again tomorrow.`], host_notified: false, guests_emailed: 0, email_mode: mode, live: true } };
+      }
     }
-    return { httpStatus: 400, body: { ok: false, errors: parsed.errors, host_notified: hostNotified, guests_emailed: 0, email_mode: mode, live: isLiveHost(parsed.hostEmail) } };
   }
+  if (errors.length || !parsed.ok || !parsed.event || !parsed.guests) {
+    const hostEmail = parsed.hostEmail ?? parsed.event?.host_email;
+    const eventId = parsed.eventId ?? parsed.event?.event_id;
+    let hostNotified = false;
+    if (hostEmail) {
+      let throttled = false;
+      if (isLiveHost(hostEmail)) {
+        const sent = await db.query(`SELECT count(*)::int AS n FROM emails WHERE kind='problem' AND direction='out' AND lower(to_addr)=lower($1) AND created_at > $2::timestamptz`, [hostEmail, day]);
+        throttled = Number(sent[0]?.n ?? 0) >= LIVE_MAX_PROBLEM_MAILS_PER_HOST_DAY;
+      }
+      if (!throttled) {
+        const tag = eventId ? `[${eventId}] ` : '';
+        const ids = await enqueue(db, [{ runId: null, kind: 'problem', to: hostEmail, subject: `${tag}Problem with your guest list file`, body: T.problemBody({ errors }) }]);
+        await drainOutbox(db, deps, now, { ids });
+        hostNotified = true;
+      }
+    }
+    return { httpStatus: 400, body: { ok: false, errors, host_notified: hostNotified, guests_emailed: 0, email_mode: mode, live: isLiveHost(hostEmail) } };
+  }
+  if (!parsed.event || !parsed.guests) return { httpStatus: 400, body: { ok: false, errors: ['The file could not be read.'], host_notified: false, guests_emailed: 0, email_mode: mode, live: false } };
   const runId = await startRun(db, parsed.event, parsed.guests, now, deps);
   return {
     httpStatus: 200,
@@ -312,7 +331,7 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
 
   if (run.status !== 'open' || (input.arrivedAt ?? now).getTime() >= d(run.closes_at)!.getTime()) {
     await log('ignored_window_closed');
-    if (isLiveRun(run) && body.trim()) {
+    if (isLiveRun(run) && body.trim() && guest.status !== 'declined' && guest.status !== 'optout') {
       const ids = await enqueue(db, [{ runId: run.id, guestId: gid, kind: 'late', to: guest.email, subject: `[${run.event_id}] Your reply to ${run.event_name}`, body: T.lateBody({ name: guest.name, eventName: run.event_name, hostEmail: run.host_email }) }]);
       if (ids.length) await drainOutbox(db, deps, now, { ids });
     }
@@ -377,7 +396,7 @@ export async function handleReply(db: Db, input: ReplyInput, now: Date, deps: De
 }
 
 /**
- * Live events: a guest whose latest accepted reply says yes or no gets one immediate acknowledgement, whatever read it (language
+ * Live events: a guest whose latest accepted reply says yes gets one immediate acknowledgement (a guest who said no is not written to again), whatever read it (language
  * model or fallback rules) and whatever state the second look is in. Exactly one per reply (unique on the reply id), so it is safe
  * to call from the reply path and from every tick: a missed one is simply made up on the next call.
  */
@@ -392,12 +411,12 @@ export async function ensureAcks(db: Db, deps: Deps, runId: string, now: Date) {
     [runId],
   );
   const mins = (new Date(String(run.closes_at)).getTime() - now.getTime()) / 60_000;
-  const todo = rows.filter((r) => r.status === 'coming' || r.status === 'declined');
+  const todo = rows.filter((r) => r.status === 'coming'); // a guest who declined is never emailed again, so a decline gets no acknowledgement
   if (!todo.length) return;
   const params: unknown[] = [];
   const tuples = todo.map((r, i) => {
     let diet: string[] = []; try { diet = JSON.parse(r.g_diet || '[]'); } catch { /* none */ }
-    const body = T.ackBody({ name: r.name, eventName: run.event_name, coming: r.status === 'coming', seats: 1 + (Number(r.g_plus) || 0), dietary: r.status === 'coming' ? diet : [], minutesLeft: mins });
+    const body = T.ackBody({ name: r.name, eventName: run.event_name, coming: true, seats: 1 + (Number(r.g_plus) || 0), dietary: diet, minutesLeft: mins });
     const b = i * 6;
     params.push(runId, r.guest_id, r.email, `[${run.event_id}] Got your RSVP: ${run.event_name}`, body, r.id);
     return `($${b + 1},$${b + 2},'out','ack',$${b + 3},$${b + 4},$${b + 5},'queued',0,$${b + 6})`;
@@ -507,7 +526,7 @@ export async function finalizeRun(db: Db, run: Row, now: Date, deps: Deps = defa
           subject: `[${run.event_id}] You are confirmed: ${run.event_name}`,
           body: T.confirmedBody({ name: g.name, eventName: run.event_name, seats: r.seats, dietary: diet }),
         });
-      } else if (r.status === 'DECLINED') {
+      } else if (r.status === 'DECLINED' && g.status !== 'declined') { // a guest who declined is never emailed again; one we could not read is told so
         msgs.push({
           runId: run.id, guestId: g.guest_id, kind: 'not_attending', to: g.email,
           subject: `[${run.event_id}] Your RSVP for ${run.event_name}`,

@@ -50,7 +50,7 @@ describe('regression EV-D1: an accepted reply is acknowledged at once, even when
     expect(await acks(db, id)).toHaveLength(1);
   });
 
-  it('a change of mind gets its own acknowledgement; unclear gets the clarification, not an ack', async () => {
+  it('a yes is acknowledged; a later decline is not written to; unclear gets the clarification, not an ack', async () => {
     const db = await mkDb(); const r = rig(db);
     const id = await startRun(db, live(), [guest(1), guest(2)], t0, r.deps);
     r.reading.set('yes', { intent: 'coming', plus_ones: 0, dietary: [], source: 'gemini' });
@@ -59,9 +59,8 @@ describe('regression EV-D1: an accepted reply is acknowledged at once, even when
     await handleReply(db, { runId: id, from: 'g1@example.com', body: 'no sorry' }, at(120), r.deps);
     await handleReply(db, { runId: id, from: 'g2@example.com', body: 'hmm' }, at(130), r.deps);
     const a = await acks(db, id);
-    expect(a).toHaveLength(2);
+    expect(a).toHaveLength(1);                              // the yes; the decline that followed gets nothing (a decliner is never emailed again)
     expect(a[0].body).toMatch(/one seat for you/);
-    expect(a[1].body).toMatch(/can't make it/);
     expect(await emails(db, id, `AND kind='clarify' AND guest_id='G002'`)).toHaveLength(1);
     expect(a.filter((x: any) => x.guest_id === 'G002')).toHaveLength(0);
   });

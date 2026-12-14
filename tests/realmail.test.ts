@@ -78,7 +78,8 @@ const guestsLive = [
 const liveEv = (o: Record<string, unknown> = {}) => ev({ event_id: 'LIVE-01', event_name: 'Rooftop Supper', venue_capacity: 3, host_email: HOST, rsvp_window_minutes: 10, reminder_gap_minutes: 4, ...o });
 
 describe('the real-email guard', () => {
-  it('only an approved host in gmail mode is live; log mode and other hosts never are', () => {
+  it('in the closed policy only an approved host in gmail mode is live; log mode and other hosts never are', () => {
+    vi.stubEnv('REAL_EMAIL_POLICY', 'allowlist');
     expect(isLiveHost(HOST)).toBe(true);
     expect(isLiveHost('RahulMP458@Gmail.com')).toBe(true);
     expect(isLiveHost('host@example.com')).toBe(false);
@@ -88,6 +89,7 @@ describe('the real-email guard', () => {
     expect(isLiveRun({ host_email: HOST })).toBe(false);
   });
   it('the approved-host list can be set by env, and synthetic recipients are always blocked', () => {
+    vi.stubEnv('REAL_EMAIL_POLICY', 'allowlist');
     vi.stubEnv('REAL_EMAIL_HOSTS', 'a@x.org, b@y.org');
     expect(isLiveHost('b@y.org')).toBe(true);
     expect(isLiveHost(HOST)).toBe(false);
@@ -286,12 +288,13 @@ describe('real-email journey (against a fake Gmail)', () => {
     expect(by['asha.guest@gmail.com']).toMatch(/confirmed/i);
     expect(by['asha.guest@gmail.com']).toMatch(/2 seats/);
     expect(by['bilal.guest@gmail.com']).toMatch(/waitlist/i);
-    expect(by['chitra.guest@gmail.com']).toMatch(/can't make it/i);
+    expect(by['chitra.guest@gmail.com']).toBeUndefined();     // declined: never emailed again, not even a notice at close
     expect(by['dev.guest@gmail.com']).toBeUndefined();        // never replied: no guest email, host report only
     expect(by[HOST]).toMatch(/headcount|attending/i);
     expect(g.sent.every((s) => /^From: .*<rahulmp458@gmail.com>$/m.test(s.raw))).toBe(true);
     const kinds = (await emails(db, id, `AND direction='out'`)).map((e) => e.kind);
-    expect(kinds).toEqual(expect.arrayContaining(['confirmed', 'waitlist', 'not_attending', 'final']));
+    expect(kinds).toEqual(expect.arrayContaining(['confirmed', 'waitlist', 'final']));
+    expect(kinds).not.toContain('not_attending');
     // exactly once: ticking again sends nothing more
     g.sent.length = 0;
     await tickRun(db, await runRow(db, id), at(12 * 60), liveDeps);

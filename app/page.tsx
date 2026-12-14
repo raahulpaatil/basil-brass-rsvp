@@ -1,7 +1,7 @@
 import { getDb, ensureSchema } from '@/lib/db';
 import { settleExpiredRuns } from '@/lib/engine';
 import { isTestEvent, runDisplayStatus } from '@/lib/labels';
-import { liveHosts } from '@/lib/live';
+import { isLiveHost } from '@/lib/live';
 import UploadForm from './upload-form';
 
 export const dynamic = 'force-dynamic';
@@ -28,8 +28,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ t
     runs = await db.query(`SELECT id, event_id, event_name, host_email, status, closes_at, created_at FROM runs ORDER BY created_at DESC LIMIT 80`);
   } catch { dbError = true; }
   // Runs hosted from the real mailbox hold real names and emails, so the public list never shows them (their direct links still work).
-  const realHosts = new Set(liveHosts());
-  runs = runs.filter((r) => !realHosts.has(String(r.host_email ?? '').trim().toLowerCase()));
+  runs = runs.filter((r) => !isLiveHost(r.host_email));
   if (sp.tests !== '1') runs = runs.filter((r) => !isTestEvent(r));
   runs = runs.slice(0, 12);
   return (

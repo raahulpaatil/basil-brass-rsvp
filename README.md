@@ -9,6 +9,9 @@ Stack: Next.js on Vercel, Neon Postgres, Resend (optional), Google Gemini flash,
 - **Guests cannot reply by email in this build.** A guest's reply is entered in the run page ("Demo: enter a guest's reply") or posted to `POST /api/replies`. `POST /api/inbound` (Resend inbound webhook) exists in the code but is not connected in demo mode.
 - Gemini reads the reply when it is available. When it is not (quota, outage), simple replies are read by fallback rules and flagged for a second look (see below). The UI and API say which reader was used.
 
+## Real email: who can trigger it
+With `EMAIL_MODE=gmail`, an event is **live** (real email from the connected Gmail, replies read from its inbox) when its Event sheet `host_email` is any real address (`REAL_EMAIL_POLICY=open`, the default). A host on `example.com`-style domains, like the template's placeholder `host@example.com`, is a simulation. Guests on reserved domains are never emailed for real. Because this lets any uploader use the mailbox, live events are limited: at most 30 real guest addresses per event (`LIVE_MAX_GUESTS`), 10 live events per host address per day, 3 bad-file notices per host address per day, and 450 guest emails per 24 hours overall. `REAL_EMAIL_POLICY=allowlist` closes it again to `REAL_EMAIL_HOSTS`. A guest who has declined or opted out is never emailed again. Live runs are hidden from the public event list; the upload redirect links straight to the run page.
+
 ## Endpoints
 - `POST /api/upload` multipart field `file`. Invalid file: the host is notified of the reasons (when the Event sheet has a valid host email), guests get nothing.
 - `POST /api/replies` JSON `{event_id | run_id, guest_id | from, body}` records a guest reply. Response includes `interpreted_as`, `plus_ones`, `dietary`, `source` (`gemini` or `rules`), `model`, and when Gemini was unavailable `llm_note` (sanitized: model, HTTP status, quota name) and `retry_after_s`.

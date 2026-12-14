@@ -1,5 +1,6 @@
 import { getDb, ensureSchema } from '@/lib/db';
 import { emailMode } from '@/lib/email';
+import { livePolicy, liveMaxGuests } from '@/lib/live';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,6 +11,8 @@ export async function GET() {
     commit: process.env.VERCEL_GIT_COMMIT_SHA ?? 'local',
     repo: process.env.VERCEL_GIT_REPO_OWNER && process.env.VERCEL_GIT_REPO_SLUG ? `https://github.com/${process.env.VERCEL_GIT_REPO_OWNER}/${process.env.VERCEL_GIT_REPO_SLUG}` : null,
     email_mode: emailMode(),
+    real_email_policy: livePolicy(),
+    live_max_guests: liveMaxGuests(),
     llm: process.env.GEMINI_API_KEY ? 'gemini' : 'rules-only',
     gemini_backup_key: !!process.env.GEMINI_API_KEY_BACKUP,
     gemini_models: [process.env.GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-flash-latest'].filter((m, i, a): m is string => !!m && a.indexOf(m) === i),
