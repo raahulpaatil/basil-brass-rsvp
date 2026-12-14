@@ -29,7 +29,7 @@ describe('defect 3: one shared deadline bounds all nested work', () => {
     r.classifyDelayMs = 0;
     await tickAll(db, at(3600 - 900), deps, { budgetMs: 5000 });
     expect((await emails(db, id, `AND status='needs_review'`)).length).toBe(0);
-  });
+  }, 30_000); // the deadline itself is asserted above (< 3.5 s); this only stops Vitest's 5 s default from cutting the second tick short
 
   it('every model call is given only the time that remains, and none is started with too little', async () => {
     const { db, r, deps } = await withPendingReviews(5);

@@ -53,7 +53,7 @@ describe('live inbox under load and at the edges', () => {
     const r3 = await pollInbox(db, at(160), deps); expect(r3.accepted).toBe(10);
     const r4 = await pollInbox(db, at(190), deps); expect(r4.accepted).toBe(0);
     expect((await db.query(`SELECT count(*)::int AS n FROM guests WHERE run_id=$1 AND status='coming'`, [id]))[0].n).toBe(90);
-  });
+  }, 30_000); // 90 replies through an in-memory database: about 1.5 s alone, slower when the whole suite runs in parallel
 
   it('a reply that arrived before the window closed still counts when the mailbox is read just after', async () => {
     const db = await mkDb();

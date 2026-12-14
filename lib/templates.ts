@@ -42,7 +42,7 @@ export const confirmedBody = (a: { name: string; eventName: string; seats: numbe
 export const waitlistBody = (a: { name: string; eventName: string; rank: number; party: number }) =>
   `Dear ${firstName(a.name)},\n\nThanks for replying about ${a.eventName}. ` +
   (a.party > 1
-    ? `The venue is full, so we can't seat you and your ${plural(a.party - 1, 'guest', 'guests')} yet. You're number ${a.rank} on the waitlist. We keep each party together, so we'll write as soon as there's room for all ${a.party} of you.`
+    ? `There aren't enough seats left for your party of ${a.party}, so we can't seat you and your ${plural(a.party - 1, 'guest', 'guests')} yet. You're number ${a.rank} on the waitlist. We keep each party together, so we'll write as soon as there's room for all ${a.party} of you.`
     : `The venue is full, so we can't offer you a seat yet. You're number ${a.rank} on the waitlist, and we'll write straight away if one opens up.`) + SIG;
 
 export const notAttendingBody = (a: { name: string; eventName: string; kind: 'declined' | 'unclear'; hostEmail?: string }) =>
